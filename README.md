@@ -55,6 +55,37 @@ The result is a single static binary `udpforwarder`; just scp it to the target m
 The default config paths are `/etc/udpforwarder/server.ini` and
 `/etc/udpforwarder/client.ini`.
 
+### Kernel side: socket buffers
+
+A UDP socket that runs out of buffer silently drops datagrams, and the kernel
+default (`net.core.rmem_default`, 208 KiB on most systems) is far too small for a
+burst of forwarded traffic. The forwarder therefore asks for 4 MiB on every UDP
+socket it creates and logs the size it actually got:
+
+```
+[INFO] data: socket buffers rcv=8388608 snd=8388608
+```
+
+The kernel doubles the request, so granting 4 MiB needs `rmem_max`/`wmem_max` of at
+least 8 MiB. If the request is clamped the forwarder says so at start-up:
+
+```
+[WARN] data: asked for 4194304 bytes of socket buffer but only got rcv=425984 snd=425984;
+       net.core.rmem_max/wmem_max is probably too low
+```
+
+Run both ends with at least:
+
+```sh
+sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216   # > 2x the requested 4 MiB
+sysctl -w net.core.rmem_default=1048576 net.core.wmem_default=1048576
+sysctl -w net.core.netdev_max_backlog=8192
+```
+
+Put it in `/etc/sysctl.d/99-udp-performance.conf` to make it survive a reboot. Check
+the effect on a live system with `ss -uapnmi` (look at `rb=`/`tb=` in the `skmem`
+line) and with the per-socket drop counter, the last column of `/proc/net/udp`.
+
 ### server config
 
 | Key | Meaning | Default |

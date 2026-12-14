@@ -45,6 +45,15 @@ const char *ufw_sockaddr_str(const struct sockaddr *sa, char *buf, size_t buflen
 /* Compares family, address and port of two sockaddrs. */
 int ufw_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b);
 
+/* Asks the kernel for UFW_SOCK_BUF bytes of send and receive buffer on a UDP
+ * socket. Datagram sockets drop silently when they run out of buffer, and the
+ * system default (208 KiB) is far too small for bursty traffic, so ask for it
+ * explicitly instead of relying on net.core.{r,w}mem_default. The kernel clamps
+ * the request to net.core.{r,w}mem_max and doubles the value it reports back;
+ * the effective size is logged. Never fatal. */
+#define UFW_SOCK_BUF (4 * 1024 * 1024)
+void ufw_udp_set_buffers(int fd, const char *what);
+
 /* Rate-limited logging: a given message is emitted at most once per interval_ms,
  * with the number of suppressed occurrences appended. */
 struct ufw_ratelog {

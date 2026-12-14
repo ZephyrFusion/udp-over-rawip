@@ -165,6 +165,8 @@ static struct mapping *map_create(struct client *c, const struct fwd_addr *remot
         return NULL;
     }
 
+    ufw_udp_set_buffers(fd, "[" EP_NAME "] local service socket");
+
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
     ev.data.fd = fd;
@@ -471,6 +473,8 @@ int client_main(const char *cfg_path)
         log_error("[" EP_NAME "] connect to server failed: %s", strerror(errno));
         goto out;
     }
+
+    ufw_udp_set_buffers(c.ctl_fd, "[" EP_NAME "] control socket");
 
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;

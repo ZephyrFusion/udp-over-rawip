@@ -161,6 +161,29 @@ int ufw_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b)
     return 0;
 }
 
+void ufw_udp_set_buffers(int fd, const char *what)
+{
+    int want = UFW_SOCK_BUF;
+    int rbuf = 0;
+    int sbuf = 0;
+    socklen_t len = sizeof(rbuf);
+
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &want, sizeof(want));
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf, &len) < 0)
+        rbuf = 0;
+    len = sizeof(sbuf);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sbuf, &len) < 0)
+        sbuf = 0;
+
+    /* The kernel reports twice the requested size, so compare against that. */
+    if (rbuf < want || sbuf < want)
+        log_warn("%s: asked for %d bytes of socket buffer but only got rcv=%d snd=%d; "
+                 "net.core.rmem_max/wmem_max is probably too low", what, want, rbuf, sbuf);
+    else
+        log_info("%s: socket buffers rcv=%d snd=%d", what, rbuf, sbuf);
+}
+
 void ufw_ratelog_reset(struct ufw_ratelog *rl)
 {
     rl->next_ms = 0;

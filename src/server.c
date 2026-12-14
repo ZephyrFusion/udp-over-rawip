@@ -73,6 +73,8 @@ static int udp_bind(const char *bind_addr, unsigned long port, int allow_v6, con
         (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
     }
 
+    ufw_udp_set_buffers(fd, what);
+
     if (bind(fd, (struct sockaddr *)&ss, slen) < 0) {
         log_error("[" EP_NAME "] bind %s %s failed: %s", what,
                   ufw_sockaddr_str((struct sockaddr *)&ss, abuf, sizeof(abuf)), strerror(errno));
