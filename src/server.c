@@ -25,7 +25,8 @@ struct server {
 
     unsigned char key[FWD_KEY_LEN];
 
-    struct sockaddr_in client; /* client control address, learned from handshakes */
+    struct sockaddr_storage client; /* client control address (IPv4 or IPv6) */
+    socklen_t client_slen;
     int have_client;
     uint64_t client_seen_ms; /* monotonic time of the latest valid handshake */
     uint64_t client_last_ts; /* last accepted handshake timestamp, for replay protection */
@@ -41,31 +42,40 @@ struct server {
     uint8_t *tx;
 };
 
-static int udp_bind(const char *bind_addr, unsigned long port)
+/* Binds a UDP socket. The control port may be IPv4 or IPv6 (an IPv6 bind also
+ * accepts IPv4 peers, so a single socket can serve both); the data port is IPv4
+ * only, because the internet-facing protocol carries 48-bit IPv4+port headers. */
+static int udp_bind(const char *bind_addr, unsigned long port, int allow_v6, const char *what)
 {
-    struct sockaddr_in sin;
+    struct sockaddr_storage ss;
+    socklen_t slen;
+    char err[256];
+    char abuf[64];
     int fd;
 
-    fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (ufw_parse_addr(bind_addr ? bind_addr : "0.0.0.0", allow_v6, &ss, &slen, err, sizeof(err)) !=
+        0) {
+        log_error("[" EP_NAME "] %s bind address is invalid: %s", what, err);
+        return -1;
+    }
+    ufw_sockaddr_set_port(&ss, (uint16_t)port);
+
+    fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         log_error("[" EP_NAME "] socket: %s", strerror(errno));
         return -1;
     }
 
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons((uint16_t)port);
-    if (!bind_addr || strcmp(bind_addr, "0.0.0.0") == 0) {
-        sin.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (inet_pton(AF_INET, bind_addr, &sin.sin_addr) != 1) {
-        log_error("[" EP_NAME "] bind address is invalid: %s", bind_addr);
-        close(fd);
-        return -1;
+    if (ss.ss_family == AF_INET6) {
+        /* Serve IPv4 peers through v4-mapped addresses too: the client may still
+         * reach us over IPv4. */
+        int off = 0;
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
     }
 
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
-        log_error("[" EP_NAME "] bind %s:%lu failed: %s", bind_addr ? bind_addr : "0.0.0.0",
-                  port, strerror(errno));
+    if (bind(fd, (struct sockaddr *)&ss, slen) < 0) {
+        log_error("[" EP_NAME "] bind %s %s failed: %s", what,
+                  ufw_sockaddr_str((struct sockaddr *)&ss, abuf, sizeof(abuf)), strerror(errno));
         close(fd);
         return -1;
     }
@@ -90,7 +100,7 @@ static void send_to_client(struct server *s, const uint8_t *buf, size_t len)
 {
     if (!s->have_client)
         return;
-    if (sendto(s->ctl_fd, buf, len, 0, (struct sockaddr *)&s->client, sizeof(s->client)) < 0)
+    if (sendto(s->ctl_fd, buf, len, 0, (struct sockaddr *)&s->client, s->client_slen) < 0)
         ufw_ratelog_emit(&s->rl_bad_data, "WARN", "[" EP_NAME "] failed to send to client: %s",
                          strerror(errno));
 }
@@ -132,16 +142,11 @@ static void on_data_readable(struct server *s)
     }
 }
 
-static int same_sockaddr(const struct sockaddr_in *a, const struct sockaddr_in *b)
-{
-    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
-}
-
 /* Control port: handshakes (0x00) and client return traffic (0x01). */
 static void on_ctl_readable(struct server *s)
 {
     for (;;) {
-        struct sockaddr_in src;
+        struct sockaddr_storage src;
         socklen_t slen = sizeof(src);
         ssize_t n;
 
@@ -176,27 +181,30 @@ static void on_ctl_readable(struct server *s)
             }
             /* Replay protection: whenever the source differs from the learned
              * client, the timestamp must strictly increase. */
-            if (!(s->have_client && same_sockaddr(&src, &s->client)) && ts <= s->client_last_ts) {
+            if (!(s->have_client &&
+                  ufw_sockaddr_eq((struct sockaddr *)&src, (struct sockaddr *)&s->client)) &&
+                ts <= s->client_last_ts) {
                 ufw_ratelog_emit(&s->rl_bad_hello, "WARN",
                                  "[" EP_NAME "] duplicate handshake timestamp (replay?), ignoring");
                 continue;
             }
 
-            if (!s->have_client || !same_sockaddr(&src, &s->client)) {
-                char buf[INET_ADDRSTRLEN] = {0};
-                inet_ntop(AF_INET, &src.sin_addr, buf, sizeof(buf));
-                log_info("[" EP_NAME "] client control address updated to %s:%u, "
-                         "handshake ACK sent", buf, ntohs(src.sin_port));
+            if (!s->have_client ||
+                !ufw_sockaddr_eq((struct sockaddr *)&src, (struct sockaddr *)&s->client)) {
+                char buf[64];
+                log_info("[" EP_NAME "] client control address updated to %s, "
+                         "handshake ACK sent", ufw_sockaddr_str((struct sockaddr *)&src, buf,
+                                                                sizeof(buf)));
             }
-            s->client = src;
+            memcpy(&s->client, &src, (size_t)slen);
+            s->client_slen = slen;
             s->have_client = 1;
             s->client_seen_ms = ufw_mono_ms();
             if (ts > s->client_last_ts)
                 s->client_last_ts = ts;
             /* Reply with an ACK: echo the client timestamp and add our own. */
             fwd_ack_build(s->key, ts, ufw_realtime_s(), s->ack);
-            if (sendto(s->ctl_fd, s->ack, sizeof(s->ack), 0, (struct sockaddr *)&src,
-                       sizeof(src)) < 0)
+            if (sendto(s->ctl_fd, s->ack, sizeof(s->ack), 0, (struct sockaddr *)&src, slen) < 0)
                 ufw_ratelog_emit(&s->rl_bad_hello, "WARN",
                                  "[" EP_NAME "] failed to send handshake ACK: %s", strerror(errno));
             continue;
@@ -206,7 +214,8 @@ static void on_ctl_readable(struct server *s)
             struct fwd_addr to;
             ssize_t payload_len = n - 1 - FWD_HDR_LEN;
 
-            if (!s->have_client || !same_sockaddr(&src, &s->client)) {
+            if (!s->have_client ||
+                !ufw_sockaddr_eq((struct sockaddr *)&src, (struct sockaddr *)&s->client)) {
                 ufw_ratelog_emit(&s->rl_bad_data, "WARN",
                                  "[" EP_NAME "] dropping forwarded data from an "
                                  "unauthenticated address");
@@ -257,6 +266,7 @@ int server_main(const char *cfg_path)
     char err[512];
     ini_t *ini;
     const char *bind_addr;
+    const char *ctl_bind_addr;
     const char *psk;
     unsigned long control_port, data_port, idle_sec;
     int rc = 1;
@@ -286,6 +296,11 @@ int server_main(const char *cfg_path)
         goto out;
     }
     bind_addr = ini_get(ini, "server", "bind");
+    /* The control port is the server <-> client link, so it may listen on IPv6; the
+     * data port stays IPv4 because it faces the internet. */
+    ctl_bind_addr = ini_get(ini, "server", "control_bind");
+    if (!ctl_bind_addr)
+        ctl_bind_addr = bind_addr;
     psk = ini_get(ini, "key", "psk");
     if (!psk)
         psk = ini_get(ini, "server", "psk");
@@ -296,10 +311,10 @@ int server_main(const char *cfg_path)
     }
     s.client_idle_ms = (uint64_t)idle_sec * 1000;
 
-    s.ctl_fd = udp_bind(bind_addr, control_port);
+    s.ctl_fd = udp_bind(ctl_bind_addr, control_port, 1, "control");
     if (s.ctl_fd < 0)
         goto out;
-    s.data_fd = udp_bind(bind_addr, data_port);
+    s.data_fd = udp_bind(bind_addr, data_port, 0, "data");
     if (s.data_fd < 0)
         goto out;
 
@@ -321,9 +336,10 @@ int server_main(const char *cfg_path)
     ufw_ratelog_reset(&s.rl_bad_hello);
     ufw_ratelog_reset(&s.rl_bad_data);
 
-    log_info("[" EP_NAME "] listening on %s control port %lu / data port %lu",
-             bind_addr ? bind_addr : "*",
-             control_port, data_port);
+    log_info("[" EP_NAME "] listening on %s control port %lu (ipv6-capable) / %s data port %lu "
+             "(ipv4 only)",
+             ctl_bind_addr ? ctl_bind_addr : "*", control_port, bind_addr ? bind_addr : "*",
+             data_port);
 
     for (;;) {
         int n = epoll_wait(s.epfd, evs, (int)(sizeof(evs) / sizeof(evs[0])), 1000);

@@ -30,7 +30,10 @@ can be told apart from the 0x02 ACK.
 The client keeps a mapping from 127.0.0.1 port to ipv4+port. Ports idle for 2 minutes must
 have their mapping removed.
 
-IPv4 only.
+The internet-facing side is IPv4 only: the data port listens on IPv4 and the forwarding
+header is a 48-bit IPv4 address plus port. The control port (the server <-> client link) may
+listen on IPv4 or IPv6, and the client may reach it over either family, so the control port
+bind address is configured separately (`server.control_bind`, defaulting to `server.bind`).
 
 # Requirements
 

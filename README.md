@@ -28,7 +28,8 @@ internet client --udp--> server:data_port --(authenticated control channel)--> c
 
 - Plain C + epoll; libsodium provides HMAC-SHA256 and the KDF; statically linked
   (musl + static libsodium).
-- IPv4 only, single client only.
+- The internet-facing data port is IPv4 only; the server <-> client control channel can
+  run over IPv4 or IPv6. Single client only.
 - Configuration files are ini.
 
 ## Build
@@ -58,7 +59,8 @@ The default config paths are `/etc/udpforwarder/server.ini` and
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `server.bind` | listen address, `0.0.0.0` means all interfaces | `0.0.0.0` |
+| `server.bind` | bind address of the data port, IPv4 only, `0.0.0.0` means all interfaces | `0.0.0.0` |
+| `server.control_bind` | bind address of the control port, IPv4 or IPv6, `::` serves both | value of `server.bind` |
 | `server.control_port` | control port (handshake/heartbeat/return traffic) | required |
 | `server.data_port` | data port (internet traffic) | required |
 | `server.client_idle_timeout` | forget the client control address after this many seconds without a handshake | 180 |
@@ -68,9 +70,9 @@ The default config paths are `/etc/udpforwarder/server.ini` and
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `client.server_host` | IPv4 address of the server | required |
+| `client.server_host` | IPv4 or IPv6 address literal of the server (`203.0.113.10`, `2001:db8::1`, `[2001:db8::1]`) | required |
 | `client.server_control_port` | server control port | required |
-| `client.local_service_host` | local service address | `127.0.0.1` |
+| `client.local_service_host` | local service address, IPv4 only | `127.0.0.1` |
 | `client.local_service_port` | local service port | required |
 | `client.heartbeat_interval` | heartbeat (handshake) interval in seconds | 30 |
 | `client.mapping_idle_timeout` | drop a mapping after this many idle seconds | 120 |
@@ -146,7 +148,9 @@ rejected (for at most 60 seconds) until they catch up, after which it heals itse
 - When the client's NAT port changes, the server only learns the new target address on
   the next heartbeat (at most 30 seconds by default); downstream datagrams sent in the
   meantime hit the old port and are lost.
-- IPv4 only.
+- The internet side is IPv4 only: the data port listens on IPv4 and the forwarding header
+  is a 48-bit IPv4 address plus port. Only the server <-> client link may use IPv6.
+- Host names are not resolved; addresses must be numeric literals.
 
 ## Layout
 

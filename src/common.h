@@ -4,6 +4,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #define UFW_VERSION "1.0.0"
 
@@ -24,6 +26,24 @@ void ufw_log(const char *level, const char *fmt, ...)
 #define log_error(...) ufw_log("ERROR", __VA_ARGS__)
 
 int ufw_set_nonblock(int fd);
+
+/* Parses a numeric address literal into ss. IPv4 dotted decimal is always
+ * accepted; when allow_v6 is set, IPv6 literals ("::1", "[::1]") are accepted
+ * too. On failure -1 is returned and err holds the reason. */
+int ufw_parse_addr(const char *host, int allow_v6, struct sockaddr_storage *ss,
+                   socklen_t *slen, char *err, size_t errlen);
+
+/* Parses a decimal port number in 1-65535. Returns -1 with the reason in err. */
+int ufw_parse_port(const char *str, uint16_t *port, char *err, size_t errlen);
+
+void ufw_sockaddr_set_port(struct sockaddr_storage *ss, uint16_t port);
+
+/* Formats an IPv4/IPv6 sockaddr as "1.2.3.4:53" / "[::1]:53". buf should hold at
+ * least 48 bytes. */
+const char *ufw_sockaddr_str(const struct sockaddr *sa, char *buf, size_t buflen);
+
+/* Compares family, address and port of two sockaddrs. */
+int ufw_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b);
 
 /* Rate-limited logging: a given message is emitted at most once per interval_ms,
  * with the number of suppressed occurrences appended. */

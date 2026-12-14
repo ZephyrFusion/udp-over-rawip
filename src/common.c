@@ -1,7 +1,9 @@
 #include "common.h"
 
+#include <arpa/inet.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <fcntl.h>
@@ -50,6 +52,112 @@ int ufw_set_nonblock(int fd)
         return -1;
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
         return -1;
+    return 0;
+}
+
+int ufw_parse_addr(const char *host, int allow_v6, struct sockaddr_storage *ss, socklen_t *slen,
+                   char *err, size_t errlen)
+{
+    char buf[INET6_ADDRSTRLEN + 2];
+    size_t len;
+    struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
+
+    memset(ss, 0, sizeof(*ss));
+    if (!host || *host == '\0') {
+        snprintf(err, errlen, "address is missing");
+        return -1;
+    }
+
+    /* also accept the bracketed form, as in "[::1]" */
+    len = strlen(host);
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        if (len - 2 >= sizeof(buf)) {
+            snprintf(err, errlen, "address is too long");
+            return -1;
+        }
+        memcpy(buf, host + 1, len - 2);
+        buf[len - 2] = '\0';
+        host = buf;
+    }
+
+    if (inet_pton(AF_INET, host, &sin->sin_addr) == 1) {
+        sin->sin_family = AF_INET;
+        *slen = sizeof(*sin);
+        return 0;
+    }
+    if (allow_v6) {
+        if (inet_pton(AF_INET6, host, &sin6->sin6_addr) == 1) {
+            sin6->sin6_family = AF_INET6;
+            *slen = sizeof(*sin6);
+            return 0;
+        }
+        snprintf(err, errlen, "not a valid ipv4 or ipv6 address literal: %s", host);
+        return -1;
+    }
+    snprintf(err, errlen, "not a valid ipv4 dotted decimal address (ipv6 is not allowed here): %s",
+             host);
+    return -1;
+}
+
+int ufw_parse_port(const char *str, uint16_t *port, char *err, size_t errlen)
+{
+    char *end = NULL;
+    unsigned long v;
+
+    if (!str || *str == '\0') {
+        snprintf(err, errlen, "port is missing");
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(str, &end, 10);
+    if (errno != 0 || end == str || *end != '\0' || v < 1 || v > 65535) {
+        snprintf(err, errlen, "port is invalid: %s", str);
+        return -1;
+    }
+    *port = (uint16_t)v;
+    return 0;
+}
+
+void ufw_sockaddr_set_port(struct sockaddr_storage *ss, uint16_t port)
+{
+    if (ss->ss_family == AF_INET6)
+        ((struct sockaddr_in6 *)ss)->sin6_port = htons(port);
+    else
+        ((struct sockaddr_in *)ss)->sin_port = htons(port);
+}
+
+const char *ufw_sockaddr_str(const struct sockaddr *sa, char *buf, size_t buflen)
+{
+    char host[INET6_ADDRSTRLEN] = {0};
+
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        inet_ntop(AF_INET6, &sin6->sin6_addr, host, sizeof(host));
+        snprintf(buf, buflen, "[%s]:%u", host, (unsigned)ntohs(sin6->sin6_port));
+    } else {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        inet_ntop(AF_INET, &sin->sin_addr, host, sizeof(host));
+        snprintf(buf, buflen, "%s:%u", host, (unsigned)ntohs(sin->sin_port));
+    }
+    return buf;
+}
+
+int ufw_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b)
+{
+    if (a->sa_family != b->sa_family)
+        return 0;
+    if (a->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *y = (const struct sockaddr_in6 *)b;
+        return x->sin6_port == y->sin6_port &&
+               memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) == 0;
+    }
+    if (a->sa_family == AF_INET) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)a;
+        const struct sockaddr_in *y = (const struct sockaddr_in *)b;
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
     return 0;
 }
 

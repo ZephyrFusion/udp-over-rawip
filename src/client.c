@@ -32,8 +32,9 @@ struct client {
     int ctl_fd; /* socket used to talk to the server control port */
     unsigned char key[FWD_KEY_LEN];
 
-    struct sockaddr_in server_addr;
-    struct sockaddr_in svc_addr;
+    struct sockaddr_storage server_addr; /* IPv4 or IPv6, from client.server_host */
+    socklen_t server_slen;
+    struct sockaddr_in svc_addr; /* the local service is always IPv4 */
 
     uint64_t hello_interval_ms;
     uint64_t next_hello_ms;
@@ -59,32 +60,22 @@ struct client {
     uint8_t *tx;
 };
 
-static int parse_ipport_pair(const char *host_str, const char *port_str, struct sockaddr_in *out,
-                             const char *what)
+/* Parses "host + port" into ss; IPv6 literals are only accepted when allow_v6 is set. */
+static int parse_ipport_pair(const char *host_str, const char *port_str, int allow_v6,
+                             struct sockaddr_storage *ss, socklen_t *slen, const char *what)
 {
-    unsigned long port;
+    char err[256];
+    uint16_t port;
 
-    memset(out, 0, sizeof(*out));
-    out->sin_family = AF_INET;
-    if (!host_str || inet_pton(AF_INET, host_str, &out->sin_addr) != 1) {
-        log_error("[" EP_NAME "] %s address is invalid: %s (only ipv4 dotted decimal is "
-                  "supported)", what, host_str ? host_str : "(empty)");
+    if (ufw_parse_addr(host_str, allow_v6, ss, slen, err, sizeof(err)) != 0) {
+        log_error("[" EP_NAME "] %s %s", what, err);
         return -1;
     }
-    if (!port_str) {
-        log_error("[" EP_NAME "] missing port for %s", what);
+    if (ufw_parse_port(port_str, &port, err, sizeof(err)) != 0) {
+        log_error("[" EP_NAME "] %s %s", what, err);
         return -1;
     }
-    errno = 0;
-    {
-        char *end = NULL;
-        port = strtoul(port_str, &end, 10);
-        if (errno != 0 || end == port_str || *end != '\0' || port < 1 || port > 65535) {
-            log_error("[" EP_NAME "] %s port is invalid: %s", what, port_str);
-            return -1;
-        }
-    }
-    out->sin_port = htons((uint16_t)port);
+    ufw_sockaddr_set_port(ss, port);
     return 0;
 }
 
@@ -404,8 +395,9 @@ int client_main(const char *cfg_path)
         log_error("[" EP_NAME "] client.server_host is missing");
         goto out;
     }
-    if (parse_ipport_pair(server_host, ini_get(ini, "client", "server_control_port"),
-                          &c.server_addr, "server_host") != 0)
+    /* The server link may run over IPv4 or IPv6. */
+    if (parse_ipport_pair(server_host, ini_get(ini, "client", "server_control_port"), 1,
+                          &c.server_addr, &c.server_slen, "server_host") != 0)
         goto out;
 
     svc_host = ini_get(ini, "client", "local_service_host");
@@ -417,8 +409,13 @@ int client_main(const char *cfg_path)
             log_error("[" EP_NAME "] client.local_service_port is missing");
             goto out;
         }
-        if (parse_ipport_pair(svc_host, svc_port_str, &c.svc_addr, "local_service") != 0)
+        struct sockaddr_storage svc;
+        socklen_t svc_slen;
+
+        /* Every mapping is a 127.0.0.1 socket, so the local service stays IPv4. */
+        if (parse_ipport_pair(svc_host, svc_port_str, 0, &svc, &svc_slen, "local_service") != 0)
             goto out;
+        memcpy(&c.svc_addr, &svc, sizeof(c.svc_addr));
     }
 
     if (ini_get_uint(ini, "client", "heartbeat_interval", 30, 1, 3600, &hello_sec) != 0) {
@@ -463,14 +460,14 @@ int client_main(const char *cfg_path)
         goto out;
     }
 
-    c.ctl_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    c.ctl_fd = socket(c.server_addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (c.ctl_fd < 0) {
         log_error("[" EP_NAME "] socket: %s", strerror(errno));
         goto out;
     }
     /* let the kernel pick the source port; after connect only packets from the
      * server control port are accepted */
-    if (connect(c.ctl_fd, (struct sockaddr *)&c.server_addr, sizeof(c.server_addr)) < 0) {
+    if (connect(c.ctl_fd, (struct sockaddr *)&c.server_addr, c.server_slen) < 0) {
         log_error("[" EP_NAME "] connect to server failed: %s", strerror(errno));
         goto out;
     }
@@ -484,13 +481,12 @@ int client_main(const char *cfg_path)
     }
 
     {
-        char sbuf[INET_ADDRSTRLEN] = {0};
-        char vbuf[INET_ADDRSTRLEN] = {0};
-        inet_ntop(AF_INET, &c.server_addr.sin_addr, sbuf, sizeof(sbuf));
-        inet_ntop(AF_INET, &c.svc_addr.sin_addr, vbuf, sizeof(vbuf));
-        log_info("[" EP_NAME "] server control port %s:%u, local service %s:%u, "
+        char sbuf[64];
+        char vbuf[64];
+        log_info("[" EP_NAME "] server control port %s, local service %s, "
                  "heartbeat interval %lu seconds, mapping idle timeout %lu seconds",
-                 sbuf, ntohs(c.server_addr.sin_port), vbuf, ntohs(c.svc_addr.sin_port), hello_sec,
+                 ufw_sockaddr_str((struct sockaddr *)&c.server_addr, sbuf, sizeof(sbuf)),
+                 ufw_sockaddr_str((struct sockaddr *)&c.svc_addr, vbuf, sizeof(vbuf)), hello_sec,
                  idle_sec);
     }
 

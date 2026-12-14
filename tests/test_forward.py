@@ -35,6 +35,21 @@ def free_udp_port():
     return port
 
 
+def has_ipv6():
+    """True when the host can bind/connect ::1."""
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    except OSError:
+        return False
+    try:
+        s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def derive_key(psk_hex=PSK_HEX):
     """Mirrors the kdf in proto.c: blake2b(key=master, salt=id_le64, personal=context)."""
     master = bytes.fromhex(psk_hex)
@@ -153,14 +168,17 @@ class Proc:
 
 class Env:
     def __init__(self, psk=PSK_HEX, client_extra="", server_extra="", idle_timeout=120,
-                 heartbeat=30, with_client=True, max_mappings=64):
+                 heartbeat=30, with_client=True, max_mappings=64, v6=False):
         self.svc = EchoService()
         self.control_port = free_udp_port()
         self.data_port = free_udp_port()
+        # v6=True: the server <-> client link runs over IPv6, the data port stays IPv4.
+        ctl_bind = "control_bind = ::1\n" if v6 else ""
+        server_host = "::1" if v6 else "127.0.0.1"
         self.server = Proc("server", f"""
 [server]
 bind = 127.0.0.1
-control_port = {self.control_port}
+{ctl_bind}control_port = {self.control_port}
 data_port = {self.data_port}
 client_idle_timeout = 180
 {server_extra}
@@ -171,7 +189,7 @@ psk = {psk}
         if with_client:
             self.client = Proc("client", f"""
 [client]
-server_host = 127.0.0.1
+server_host = {server_host}
 server_control_port = {self.control_port}
 local_service_host = 127.0.0.1
 local_service_port = {self.svc.port}
@@ -538,6 +556,44 @@ def test_max_mappings_limit():
         env.cleanup()
 
 
+def test_ipv6_server_client_link():
+    """The server <-> client link runs over IPv6 while the internet side stays IPv4."""
+    if not has_ipv6():
+        print("    (skipped: the host has no usable ::1)")
+        return
+    env = Env(v6=True)
+    try:
+        assert "client control address updated to [::1]:" in env.server.text(), env.server.text()
+        assert "ipv6" in env.server.text(), env.server.text()
+        c = inet_client()
+        c.sendto(b"v6-link", ("127.0.0.1", env.data_port))
+        got = c.recv(65535)
+        assert got == b"echo:v6-link", got
+        # a second round reuses the mapping
+        c.sendto(b"again", ("127.0.0.1", env.data_port))
+        assert c.recv(65535) == b"echo:again"
+        c.close()
+    finally:
+        env.stop()
+        env.cleanup()
+
+
+def test_dual_stack_control_port():
+    """A control port bound to :: also serves an IPv4 client (v4-mapped addresses)."""
+    if not has_ipv6():
+        print("    (skipped: the host has no usable ::1)")
+        return
+    env = Env(server_extra="control_bind = ::")
+    try:
+        c = inet_client()
+        c.sendto(b"dual", ("127.0.0.1", env.data_port))
+        assert c.recv(65535) == b"echo:dual"
+        c.close()
+    finally:
+        env.stop()
+        env.cleanup()
+
+
 def test_bad_config():
     """Bad config must produce a clear error and exit with a non-zero status."""
     def run(mode, text):
@@ -559,9 +615,19 @@ def test_bad_config():
     rc, err = run("client", f"[client]\nserver_control_port = 7000\n[key]\npsk = {PSK_HEX}\n")
     assert rc != 0 and "server_host" in err, err
 
-    rc, err = run("client", f"[client]\nserver_host = ::1\nserver_control_port = 7000\n"
+    rc, err = run("client", f"[client]\nserver_host = example.com\nserver_control_port = 7000\n"
                             f"local_service_port = 53\n[key]\npsk = {PSK_HEX}\n")
-    assert rc != 0 and "ipv4" in err, err
+    assert rc != 0 and "server_host" in err, err
+
+    # the internet-facing data port is IPv4 only
+    rc, err = run("server", f"[server]\nbind = ::\ncontrol_port = 7000\ndata_port = 7001\n"
+                            f"[key]\npsk = {PSK_HEX}\n")
+    assert rc != 0 and "ipv4" in err and "data" in err, err
+
+    # the control port accepts IPv6 literals, but they still have to be valid
+    rc, err = run("server", f"[server]\ncontrol_bind = 2001:zz::1\ncontrol_port = 7000\n"
+                            f"data_port = 7001\n[key]\npsk = {PSK_HEX}\n")
+    assert rc != 0 and "control" in err, err
 
     rc, err = run("client", f"[client]\nserver_host = 1.2.3.4\nserver_control_port = 7000\n"
                             f"[key]\npsk = short\n")
@@ -584,6 +650,8 @@ TESTS = [
     test_passthrough_passphrase_psk,
     test_sustained_traffic_with_fast_heartbeat,
     test_max_mappings_limit,
+    test_ipv6_server_client_link,
+    test_dual_stack_control_port,
     test_bad_config,
 ]
 
