@@ -10,13 +10,43 @@
 #include <unistd.h>
 #include <errno.h>
 
+#include "ini.h"
+
 #define RATELOG_INTERVAL_MS 5000
+
+/* Bounds of the duplication settings: more than 8 copies of every datagram is
+ * never useful, and a gap longer than a second adds more latency than it saves. */
+#define DUP_COPIES_DEFAULT 2
+#define DUP_COPIES_MAX 8
+#define DUP_DELAY_MS_DEFAULT 50
+#define DUP_DELAY_MS_MAX 1000
 
 uint64_t ufw_mono_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+int ufw_get_dup_config(const ini_t *ini, const char *section, unsigned *copies, uint64_t *delay_ms,
+                       char *err, size_t errlen)
+{
+    unsigned long n;
+
+    if (ini_get_uint(ini, section, "duplicate_copies", DUP_COPIES_DEFAULT, 1, DUP_COPIES_MAX,
+                     &n) != 0) {
+        snprintf(err, errlen, "%s.duplicate_copies must be within 1-%d", section, DUP_COPIES_MAX);
+        return -1;
+    }
+    *copies = (unsigned)n;
+    if (ini_get_uint(ini, section, "duplicate_delay_ms", DUP_DELAY_MS_DEFAULT, 0, DUP_DELAY_MS_MAX,
+                     &n) != 0) {
+        snprintf(err, errlen, "%s.duplicate_delay_ms must be within 0-%d", section,
+                 DUP_DELAY_MS_MAX);
+        return -1;
+    }
+    *delay_ms = (uint64_t)n;
+    return 0;
 }
 
 uint64_t ufw_realtime_s(void)

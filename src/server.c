@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include "common.h"
+#include "dedup.h"
+#include "dupsend.h"
 #include "ini.h"
 #include "proto.h"
 
@@ -35,6 +37,14 @@ struct server {
     struct ufw_ratelog rl_data_noclient;
     struct ufw_ratelog rl_bad_hello;
     struct ufw_ratelog rl_bad_data;
+
+    /* Redundant downstream sending (data port -> client) and duplicate
+     * suppression for the upstream traffic the client sends back. */
+    struct dupsend dup;
+    struct dedup dedup;
+    uint32_t seq_next; /* sequence number of the next downstream datagram */
+    int seq_enabled;   /* send FWD_TYPE_DATA_SEQ (with a sequence number) */
+    uint64_t next_stats_ms;
 
     uint8_t ack[FWD_ACK_LEN];
 
@@ -98,13 +108,20 @@ static int ep_add(int epfd, int fd, const char *name)
     return 0;
 }
 
-static void send_to_client(struct server *s, const uint8_t *buf, size_t len)
+static void tx_to_client(void *ctx, const uint8_t *buf, size_t len)
 {
+    struct server *s = ctx;
+
     if (!s->have_client)
         return;
     if (sendto(s->ctl_fd, buf, len, 0, (struct sockaddr *)&s->client, s->client_slen) < 0)
         ufw_ratelog_emit(&s->rl_bad_data, "WARN", "[" EP_NAME "] failed to send to client: %s",
                          strerror(errno));
+}
+
+static void send_to_client(struct server *s, const uint8_t *buf, size_t len)
+{
+    dupsend_send(&s->dup, buf, len, ufw_mono_ms());
 }
 
 /* Data port: internet client -> client control port. */
@@ -136,11 +153,20 @@ static void on_data_readable(struct server *s)
 
         fwd_addr_from_sockaddr(&from, &src);
         fwd_hdr_pack(hdr, &from);
-        s->tx[0] = FWD_TYPE_DATA;
-        memcpy(s->tx + 1, hdr, FWD_HDR_LEN);
-        if (n > 0)
-            memcpy(s->tx + 1 + FWD_HDR_LEN, s->rx, (size_t)n);
-        send_to_client(s, s->tx, 1 + FWD_HDR_LEN + (size_t)n);
+        if (s->seq_enabled) {
+            s->tx[0] = FWD_TYPE_DATA_SEQ;
+            fwd_seq_pack(s->tx + 1, s->seq_next++);
+            memcpy(s->tx + 1 + FWD_SEQ_LEN, hdr, FWD_HDR_LEN);
+            if (n > 0)
+                memcpy(s->tx + FWD_DATA_SEQ_HDR_LEN, s->rx, (size_t)n);
+            send_to_client(s, s->tx, FWD_DATA_SEQ_HDR_LEN + (size_t)n);
+        } else {
+            s->tx[0] = FWD_TYPE_DATA;
+            memcpy(s->tx + 1, hdr, FWD_HDR_LEN);
+            if (n > 0)
+                memcpy(s->tx + 1 + FWD_HDR_LEN, s->rx, (size_t)n);
+            send_to_client(s, s->tx, 1 + FWD_HDR_LEN + (size_t)n);
+        }
     }
 }
 
@@ -212,9 +238,11 @@ static void on_ctl_readable(struct server *s)
             continue;
         }
 
-        if (s->rx[0] == FWD_TYPE_DATA) {
+        if (s->rx[0] == FWD_TYPE_DATA || s->rx[0] == FWD_TYPE_DATA_SEQ) {
+            int with_seq = s->rx[0] == FWD_TYPE_DATA_SEQ;
+            size_t hdr_off = 1 + (with_seq ? FWD_SEQ_LEN : 0);
             struct fwd_addr to;
-            ssize_t payload_len = n - 1 - FWD_HDR_LEN;
+            ssize_t payload_len;
 
             if (!s->have_client ||
                 !ufw_sockaddr_eq((struct sockaddr *)&src, (struct sockaddr *)&s->client)) {
@@ -223,12 +251,18 @@ static void on_ctl_readable(struct server *s)
                                  "unauthenticated address");
                 continue;
             }
-            if (payload_len < 0) {
+            if ((size_t)n < hdr_off + FWD_HDR_LEN) {
                 ufw_ratelog_emit(&s->rl_bad_data, "WARN",
                                  "[" EP_NAME "] dropping short forwarded data packet");
                 continue;
             }
-            fwd_hdr_unpack(s->rx + 1, &to);
+            /* The client sends every datagram twice; the second copy carries the
+             * same sequence number and is dropped here. */
+            if (with_seq &&
+                !dedup_admit(&s->dedup, fwd_seq_unpack(s->rx + 1), ufw_mono_ms()))
+                continue;
+            payload_len = n - (ssize_t)hdr_off - FWD_HDR_LEN;
+            fwd_hdr_unpack(s->rx + hdr_off, &to);
             {
                 struct sockaddr_in dst;
 
@@ -236,7 +270,7 @@ static void on_ctl_readable(struct server *s)
                 dst.sin_family = AF_INET;
                 dst.sin_addr.s_addr = htonl(to.ip);
                 dst.sin_port = htons(to.port);
-                if (sendto(s->data_fd, s->rx + 1 + FWD_HDR_LEN, (size_t)payload_len, 0,
+                if (sendto(s->data_fd, s->rx + hdr_off + FWD_HDR_LEN, (size_t)payload_len, 0,
                            (struct sockaddr *)&dst, sizeof(dst)) < 0)
                     ufw_ratelog_emit(&s->rl_bad_data, "WARN",
                                      "[" EP_NAME "] data port reply failed: %s", strerror(errno));
@@ -271,6 +305,8 @@ int server_main(const char *cfg_path)
     const char *ctl_bind_addr;
     const char *psk;
     unsigned long control_port, data_port, idle_sec;
+    unsigned dup_copies = 1;
+    uint64_t dup_delay_ms = 0;
     int rc = 1;
 
     memset(&s, 0, sizeof(s));
@@ -295,6 +331,10 @@ int server_main(const char *cfg_path)
     }
     if (ini_get_uint(ini, "server", "client_idle_timeout", 180, 10, 86400, &idle_sec) != 0) {
         log_error("[" EP_NAME "] client_idle_timeout is invalid");
+        goto out;
+    }
+    if (ufw_get_dup_config(ini, "server", &dup_copies, &dup_delay_ms, err, sizeof(err)) != 0) {
+        log_error("[" EP_NAME "] %s", err);
         goto out;
     }
     bind_addr = ini_get(ini, "server", "bind");
@@ -329,7 +369,7 @@ int server_main(const char *cfg_path)
         goto out;
 
     s.rx = malloc(UFW_MAX_PKT);
-    s.tx = malloc(UFW_MAX_PKT + 1 + FWD_HDR_LEN);
+    s.tx = malloc(UFW_MAX_PKT + FWD_DATA_SEQ_HDR_LEN);
     if (!s.rx || !s.tx) {
         log_error("[" EP_NAME "] out of memory");
         goto out;
@@ -337,14 +377,48 @@ int server_main(const char *cfg_path)
     ufw_ratelog_reset(&s.rl_data_noclient);
     ufw_ratelog_reset(&s.rl_bad_hello);
     ufw_ratelog_reset(&s.rl_bad_data);
+    dedup_reset(&s.dedup);
+    dupsend_init(&s.dup, tx_to_client, &s, dup_copies, dup_delay_ms, "[" EP_NAME "]");
+    /* Sequence numbers (and therefore duplicate suppression) only make sense when
+     * datagrams are actually duplicated; with duplicate_copies = 1 the old
+     * FWD_TYPE_DATA format is used, which older peers still understand. */
+    s.seq_enabled = dup_copies >= 2;
 
     log_info("[" EP_NAME "] listening on %s control port %lu (ipv6-capable) / %s data port %lu "
              "(ipv4 only)",
              ctl_bind_addr ? ctl_bind_addr : "*", control_port, bind_addr ? bind_addr : "*",
              data_port);
+    log_info("[" EP_NAME "] sending every datagram %u time(s), %llu ms apart, and dropping "
+             "duplicates on receive",
+             dup_copies, (unsigned long long)dup_delay_ms);
 
     for (;;) {
-        int n = epoll_wait(s.epfd, evs, (int)(sizeof(evs) / sizeof(evs[0])), 1000);
+        uint64_t now;
+        uint64_t due;
+        int timeout_ms = 1000;
+        int n;
+
+        /* Release the delayed copies that are due and wake up in time for the
+         * next one. */
+        due = dupsend_flush(&s.dup, ufw_mono_ms());
+        if (due != UFW_DUPSEND_NONE) {
+            int64_t until = (int64_t)(due - ufw_mono_ms());
+            if (until < 0)
+                until = 0;
+            if (until < timeout_ms)
+                timeout_ms = (int)until;
+        }
+        now = ufw_mono_ms();
+        if (now >= s.next_stats_ms) {
+            s.next_stats_ms = now + 60000;
+            if (s.dedup.dup)
+                log_info("[" EP_NAME "] duplicate suppression: %llu copies dropped, "
+                         "%llu datagrams forwarded",
+                         (unsigned long long)s.dedup.dup,
+                         (unsigned long long)s.dedup.seen);
+        }
+
+        n = epoll_wait(s.epfd, evs, (int)(sizeof(evs) / sizeof(evs[0])), timeout_ms);
 
         if (n < 0) {
             if (errno == EINTR)
@@ -363,6 +437,7 @@ int server_main(const char *cfg_path)
     rc = 0;
 
 out:
+    dupsend_free(&s.dup);
     free(s.rx);
     free(s.tx);
     if (s.epfd >= 0)

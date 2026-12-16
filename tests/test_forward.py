@@ -23,6 +23,7 @@ PSK_HEX = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 TYPE_HELLO = 0x00
 TYPE_DATA = 0x01
 TYPE_ACK = 0x02
+TYPE_DATA_SEQ = 0x03
 TS_SKEW = 60
 
 
@@ -71,6 +72,20 @@ def ack_pkt(key, client_ts, server_ts=None):
     body = struct.pack(">QQ", client_ts, server_ts)
     mac = hmac.new(key, body, hashlib.sha256).digest()
     return bytes([TYPE_ACK]) + body + mac
+
+
+def data_seq_pkt(seq, ip, port, payload):
+    """A 0x03 data message: type | seq(4) | ipv4(4) | port(2) | payload."""
+    return bytes([TYPE_DATA_SEQ]) + struct.pack(">IIH", seq, ip, port) + payload
+
+
+def data_pkt(ip, port, payload):
+    """A legacy 0x01 data message: type | ipv4(4) | port(2) | payload."""
+    return bytes([TYPE_DATA]) + struct.pack(">IH", ip, port) + payload
+
+
+def ip4_int(dotted):
+    return struct.unpack(">I", socket.inet_aton(dotted))[0]
 
 
 def check_ack(pkt, key, client_ts):
@@ -634,6 +649,164 @@ def test_bad_config():
     assert rc != 0, err
 
 
+def test_duplicate_copies_are_sent_and_deduplicated():
+    """With the default settings every datagram crosses the link twice; the receiver
+    drops the copy, so the local service and the internet client each see it once."""
+    env = Env()
+    try:
+        c = inet_client()
+        before = env.svc.hits
+        c.sendto(b"hello", ("127.0.0.1", env.data_port))
+        assert c.recv(65535) == b"echo:hello"
+        assert env.svc.hits == before + 1, f"local service saw {env.svc.hits - before} copies"
+        # no second reply may arrive: the server drops the upstream duplicate
+        assert recv_or_none(c, 0.5) is None, "internet client received a duplicate reply"
+        c.close()
+    finally:
+        env.stop()
+        env.cleanup()
+
+
+def test_server_sends_two_copies_and_dedups_upstream():
+    """The server sends each downstream datagram twice (same sequence number), and
+    forwards an upstream datagram that arrives twice only once."""
+    env = Env(with_client=False)
+    try:
+        key = derive_key()
+        ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ctl.bind(("127.0.0.1", 0))
+        ctl.settimeout(2)
+        ts = int(time.time())
+        ctl.sendto(hello_pkt(key, ts), ("127.0.0.1", env.control_port))
+        check_ack(ctl.recv(1024), key, ts)
+
+        # downstream: one datagram from the internet -> two copies on the control port
+        c = inet_client()
+        c.sendto(b"down", ("127.0.0.1", env.data_port))
+        copies = [ctl.recv(2048), ctl.recv(2048)]
+        for pkt in copies:
+            assert pkt[0] == TYPE_DATA_SEQ, f"expected a 0x03 message, got {pkt[0]:#04x}"
+            seq, ip, port = struct.unpack(">IIH", pkt[1:11])
+            assert pkt[11:] == b"down", pkt[11:]
+            assert (ip, port) == (ip4_int("127.0.0.1"), c.getsockname()[1]), (ip, port)
+        assert copies[0][1:5] == copies[1][1:5], "the two copies must carry the same sequence"
+
+        # upstream: the same datagram twice -> forwarded to the internet client once
+        ip, port = ip4_int("127.0.0.1"), c.getsockname()[1]
+        for _ in range(2):
+            ctl.sendto(data_seq_pkt(1, ip, port, b"up"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"up"
+        assert recv_or_none(c, 0.5) is None, "the duplicate copy was forwarded"
+
+        # a new sequence number is forwarded again
+        ctl.sendto(data_seq_pkt(2, ip, port, b"up2"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"up2"
+
+        # a copy that turns up after a newer sequence number was admitted is still
+        # a duplicate (the window must have moved with the newest number)
+        ctl.sendto(data_seq_pkt(10, ip, port, b"ten"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"ten"
+        ctl.sendto(data_seq_pkt(11, ip, port, b"eleven"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"eleven"
+        ctl.sendto(data_seq_pkt(10, ip, port, b"ten again"), ("127.0.0.1", env.control_port))
+        assert recv_or_none(c, 0.5) is None, "a late duplicate copy was forwarded"
+
+        # A number far below the newest one is not a duplicate: only numbers that
+        # were admitted recently are remembered. This is what lets a peer through
+        # that restarts and starts counting from 0 again; before, everything the new
+        # run sent was dropped as stale because it was more than the window behind
+        # the newest number (see tests/test_dedup.c for the same thing in isolation).
+        ctl.sendto(data_seq_pkt(2048, ip, port, b"far"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"far"
+        ctl.sendto(data_seq_pkt(0, ip, port, b"restarted"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"restarted"
+        # ... and its own second copy is still dropped
+        ctl.sendto(data_seq_pkt(0, ip, port, b"restarted"), ("127.0.0.1", env.control_port))
+        assert recv_or_none(c, 0.5) is None, "a duplicate copy was forwarded"
+
+        # the legacy 0x01 format is still understood
+        ctl.sendto(data_pkt(ip, port, b"legacy"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"legacy"
+        ctl.close()
+        c.close()
+    finally:
+        env.stop()
+        env.cleanup()
+
+
+def test_client_dedups_downstream_and_duplicates_upstream():
+    """A client talking to a hand-rolled server: the two copies of one 0x03 datagram
+    reach the local service once, and the client's reply goes out twice."""
+    svc = EchoService()
+    cport = free_udp_port()
+    client = Proc("client", f"""
+[client]
+server_host = 127.0.0.1
+server_control_port = {cport}
+local_service_port = {svc.port}
+[key]
+psk = {PSK_HEX}
+""")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", cport))
+    srv.settimeout(3)
+    try:
+        key = derive_key()
+        hello, addr = srv.recvfrom(1024)
+        assert hello[0] == TYPE_HELLO, f"expected a handshake, got {hello[0]:#04x}"
+        srv.sendto(ack_pkt(key, struct.unpack(">Q", hello[1:9])[0]), addr)
+
+        ip, port = ip4_int("203.0.113.9"), 4242
+        for _ in range(2):
+            srv.sendto(data_seq_pkt(7, ip, port, b"ping"), addr)
+        wait_until(lambda: svc.hits == 1, 5, desc="local service got the datagram once")
+
+        replies = [srv.recv(2048), srv.recv(2048)]
+        for pkt in replies:
+            assert pkt[0] == TYPE_DATA_SEQ, f"expected a 0x03 message, got {pkt[0]:#04x}"
+            seq, rip, rport = struct.unpack(">IIH", pkt[1:11])
+            assert seq == 0, f"expected sequence 0, got {seq}"
+            assert (rip, rport) == (ip, port), (rip, rport)
+            assert pkt[11:] == b"echo:ping", pkt[11:]
+        assert recv_or_none(srv, 0.5) is None, "the client sent more than two copies"
+    finally:
+        srv.close()
+        client.stop()
+        client.cleanup()
+        svc.close()
+
+def test_single_copy_mode_keeps_the_legacy_format():
+    """duplicate_copies = 1 turns duplication off and falls back to the 0x01 data
+    format (no sequence number, no dedup), so a new peer can still serve an old one."""
+    env = Env(with_client=False, server_extra="duplicate_copies = 1\n")
+    try:
+        key = derive_key()
+        ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ctl.bind(("127.0.0.1", 0))
+        ctl.settimeout(2)
+        ts = int(time.time())
+        ctl.sendto(hello_pkt(key, ts), ("127.0.0.1", env.control_port))
+        check_ack(ctl.recv(1024), key, ts)
+
+        c = inet_client()
+        c.sendto(b"down", ("127.0.0.1", env.data_port))
+        pkt = ctl.recv(2048)
+        assert pkt[0] == TYPE_DATA, f"expected the legacy 0x01 format, got {pkt[0]:#04x}"
+        assert pkt[7:] == b"down", pkt[7:]
+        assert recv_or_none(ctl, 0.5) is None, "duplication is off, only one copy may be sent"
+
+        # legacy upstream datagrams are forwarded without duplicate suppression
+        ip, port = ip4_int("127.0.0.1"), c.getsockname()[1]
+        for _ in range(2):
+            ctl.sendto(data_pkt(ip, port, b"up"), ("127.0.0.1", env.control_port))
+        assert c.recv(2048) == b"up"
+        assert c.recv(2048) == b"up"
+        ctl.close()
+        c.close()
+    finally:
+        env.stop()
+        env.cleanup()
+
 TESTS = [
     test_basic_forward,
     test_multi_client_isolation,
@@ -653,6 +826,10 @@ TESTS = [
     test_ipv6_server_client_link,
     test_dual_stack_control_port,
     test_bad_config,
+    test_duplicate_copies_are_sent_and_deduplicated,
+    test_server_sends_two_copies_and_dedups_upstream,
+    test_client_dedups_downstream_and_duplicates_upstream,
+    test_single_copy_mode_keeps_the_legacy_format,
 ]
 
 

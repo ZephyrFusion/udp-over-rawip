@@ -7,6 +7,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include "ini.h"
+
 #define UFW_VERSION "1.0.0"
 
 /* Max size of a single UDP datagram (IPv4 UDP payload limit). */
@@ -53,6 +55,13 @@ int ufw_sockaddr_eq(const struct sockaddr *a, const struct sockaddr *b);
  * the effective size is logged. Never fatal. */
 #define UFW_SOCK_BUF (4 * 1024 * 1024)
 void ufw_udp_set_buffers(int fd, const char *what);
+
+/* Redundant sending (see dupsend.h): reads <section>.duplicate_copies (how many
+ * times every datagram is sent, default 2, 1 disables duplication) and
+ * <section>.duplicate_delay_ms (gap between two copies, default 50 ms).
+ * Returns -1 when either value is missing/invalid, with the reason in err. */
+int ufw_get_dup_config(const ini_t *ini, const char *section, unsigned *copies, uint64_t *delay_ms,
+                       char *err, size_t errlen);
 
 /* Rate-limited logging: a given message is emitted at most once per interval_ms,
  * with the number of suppressed occurrences appended. */

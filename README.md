@@ -95,6 +95,8 @@ line) and with the per-socket drop counter, the last column of `/proc/net/udp`.
 | `server.control_port` | control port (handshake/heartbeat/return traffic) | required |
 | `server.data_port` | data port (internet traffic) | required |
 | `server.client_idle_timeout` | forget the client control address after this many seconds without a handshake | 180 |
+| `server.duplicate_copies` | how many times every datagram is sent to the client (1 disables duplication and dedup) | 2 |
+| `server.duplicate_delay_ms` | gap between two copies, in milliseconds | 50 |
 | `key.psk` | pre-shared key, see below | required |
 
 ### client config
@@ -108,6 +110,8 @@ line) and with the per-socket drop counter, the last column of `/proc/net/udp`.
 | `client.heartbeat_interval` | heartbeat (handshake) interval in seconds | 30 |
 | `client.mapping_idle_timeout` | drop a mapping after this many idle seconds | 120 |
 | `client.max_mappings` | upper bound of the mapping table | 1024 |
+| `client.duplicate_copies` | how many times every datagram is sent to the server (1 disables duplication and dedup) | 2 |
+| `client.duplicate_delay_ms` | gap between two copies, in milliseconds | 50 |
 
 `key.psk` accepts two forms: 64 hex characters (recommended, `openssl rand -hex 32`) are
 used as a 32-byte raw key; anything else is treated as a passphrase (at least 16
@@ -132,6 +136,7 @@ big-endian Unix seconds, MACs are the raw 32 bytes of HMAC-SHA256.
 | handshake | client -> server | `0x00 \| ts(8) \| hmac(ts)(32)`, 41 bytes |
 | handshake reply | server -> client | `0x02 \| our ts(8) \| server ts(8) \| hmac(both ts)(32)`, 49 bytes |
 | data | both ways | `0x01 \| ipv4(4) \| port(2) \| payload` |
+| data with sequence number | both ways | `0x03 \| seq(4) \| ipv4(4) \| port(2) \| payload` |
 
 Flow:
 
@@ -155,6 +160,63 @@ Flow:
 
 Downstream data messages carry the `0x01` type byte so they can be told apart from ACKs
 (`0x02`) without ambiguity on the same control port.
+
+### Redundant sending and duplicate suppression
+
+International links (and policers in general) drop single datagrams. The forwarder
+therefore sends every datagram more than once over the client <-> server link:
+the first copy immediately, the rest `duplicate_delay_ms` apart (5 ms by default,
+one copy every 5 ms after the first). All copies carry the same 32-bit sequence
+number, and the receiver remembers the numbers it admitted recently, so a copy
+that shows up twice is dropped before it reaches the local service or the internet
+client. That memory is bounded both by count and by age: at most 4096 numbers are
+remembered (the oldest is evicted first), and a number is forgotten 5 seconds
+after it was seen (`UFW_DEDUP_RING` / `UFW_DEDUP_MAX_AGE_MS` in `src/dedup.h`).
+The count bound caps memory and scan cost at high packet rates. The age bound is
+what lets the window recover on its own: sequence numbers are only meaningful
+within one run of the sending process, so a peer that restarts - and starts
+counting from 0 again - must not have its new traffic taken for a replay of the
+old one. On a slow link the count bound alone would keep the previous run's
+numbers around for many minutes. A copy only ever travels `duplicate_delay_ms`
+behind the original, so 5 seconds is a very wide margin.
+
+Spacing the copies matters, and what matters is the total span `(copies - 1) *
+duplicate_delay_ms`, not the number of copies. Measured on a 60 packets/s,
+1000-byte echo flow over a QoS'd trans-Pacific link (raye <-> lap, 130 ms RTT),
+300 packets per block, blocks interleaved so that slow drifts of the link hit
+every setting equally:
+
+| setting | span | blocks | median loss | worst block |
+| --- | --- | --- | --- | --- |
+| 1 copy (control) | 0 ms | 8 | 4.5% | 76.7% |
+| 2 x 5 ms | 5 ms | 13 | 4.7% | 76.3% |
+| 2 x 10 ms | 10 ms | 13 | 2.0% | 8.0% |
+| 3 x 5 ms | 10 ms | 8 | 2.0% | 8.0% |
+| 2 x 30 ms | 30 ms | 5 | 5.3% | 6.3% |
+| 2 x 50 ms | 50 ms | 1 | 0.0% | 0.0% |
+| 2 x 100 ms | 100 ms | 1 | 0.0% | 0.0% |
+
+Two things are visible. The median barely moves, but the bad blocks do: with a
+span below ~10 ms the link still produces blocks where 35-77% of the datagrams
+are lost, because a burst of loss (or the rate limiter) lasts longer than the gap
+and takes both copies. A span of 10 ms is enough to avoid those, and everything
+above it looks alike - so the default is 50 ms, a few packet slots of margin over
+the smallest span that worked, and the worst case added latency is one gap (only
+a datagram whose first copy was lost waits for the second).
+
+`duplicate_copies = 1` disables the whole mechanism and
+falls back to the `0x01` format, which is also what to use when one end still runs
+an older build (older builds do not know message type `0x03` and would drop it).
+Message type `0x01` continues to be accepted in both directions, so a new receiver
+works with an old sender without any configuration change.
+
+The duplicate queue holds at most 1024 entries; if the loop ever stalls badly
+enough to fill it, the extra copies are dropped (with a rate-limited warning) and
+forwarding continues. Duplicate counts are logged at most once a minute:
+
+```
+[INFO] duplicate suppression: 118 copies dropped, 1174 datagrams forwarded
+```
 
 ### Replay protection
 
@@ -190,6 +252,8 @@ src/main.c     command line entry point
 src/common.*   clocks, logging, rate-limited logging
 src/ini.*      ini parser
 src/proto.*    message formats, KDF, HMAC
+src/dedup.*    memory of recently admitted sequence numbers (duplicate suppression)
+src/dupsend.*  redundant sending with a delay between copies
 src/server.c   server: control port + data port
 src/client.c   client: mapping table + local service I/O
 tests/test_forward.py  end-to-end tests

@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include "common.h"
+#include "dedup.h"
+#include "dupsend.h"
 #include "ini.h"
 #include "proto.h"
 
@@ -55,6 +57,14 @@ struct client {
     struct ufw_ratelog rl_ctl;
     struct ufw_ratelog rl_local;
     struct ufw_ratelog rl_unacked;
+
+    /* Redundant upstream sending (local service -> server) and duplicate
+     * suppression for the downstream traffic the server forwards. */
+    struct dupsend dup;
+    struct dedup dedup;
+    uint32_t seq_next; /* sequence number of the next upstream datagram */
+    int seq_enabled;   /* send FWD_TYPE_DATA_SEQ (with a sequence number) */
+    uint64_t next_stats_ms;
 
     uint8_t *rx;
     uint8_t *tx;
@@ -292,23 +302,31 @@ static void on_ctl_readable(struct client *c)
             handle_ack(c, c->rx, (size_t)n);
             continue;
         }
-        if (c->rx[0] != FWD_TYPE_DATA) {
+        if (c->rx[0] != FWD_TYPE_DATA && c->rx[0] != FWD_TYPE_DATA_SEQ) {
             ufw_ratelog_emit(&c->rl_ctl, "WARN",
                              "[" EP_NAME "] unknown message type %u on control port", c->rx[0]);
             continue;
         }
-        if ((size_t)n < 1 + FWD_HDR_LEN) {
-            ufw_ratelog_emit(&c->rl_ctl, "WARN",
-                             "[" EP_NAME "] dropping short downstream packet (%zd bytes)", n);
-            continue;
-        }
 
         {
+            int with_seq = c->rx[0] == FWD_TYPE_DATA_SEQ;
+            size_t hdr_off = 1 + (with_seq ? FWD_SEQ_LEN : 0);
             struct fwd_addr remote;
             struct mapping *m;
-            size_t payload_len = (size_t)n - 1 - FWD_HDR_LEN;
+            size_t payload_len;
 
-            fwd_hdr_unpack(c->rx + 1, &remote);
+            if ((size_t)n < hdr_off + FWD_HDR_LEN) {
+                ufw_ratelog_emit(&c->rl_ctl, "WARN",
+                                 "[" EP_NAME "] dropping short downstream packet (%zd bytes)", n);
+                continue;
+            }
+            /* The server sends every datagram twice; the second copy carries the
+             * same sequence number and is dropped here. */
+            if (with_seq &&
+                !dedup_admit(&c->dedup, fwd_seq_unpack(c->rx + 1), ufw_mono_ms()))
+                continue;
+            payload_len = (size_t)n - hdr_off - FWD_HDR_LEN;
+            fwd_hdr_unpack(c->rx + hdr_off, &remote);
             m = map_by_remote(c, &remote);
             if (!m) {
                 m = map_create(c, &remote);
@@ -316,7 +334,7 @@ static void on_ctl_readable(struct client *c)
                     continue;
             }
             m->last_ms = ufw_mono_ms();
-            if (send(m->fd, c->rx + 1 + FWD_HDR_LEN, payload_len, 0) < 0)
+            if (send(m->fd, c->rx + hdr_off + FWD_HDR_LEN, payload_len, 0) < 0)
                 ufw_ratelog_emit(&c->rl_local, "WARN",
                                  "[" EP_NAME "] failed to send to the local service: %s",
                                  strerror(errno));
@@ -354,15 +372,32 @@ static void on_local_readable(struct client *c, int fd)
             return;
         }
 
-        c->tx[0] = FWD_TYPE_DATA;
-        fwd_hdr_pack(c->tx + 1, &m->remote);
-        if (n > 0)
-            memcpy(c->tx + 1 + FWD_HDR_LEN, c->rx, (size_t)n);
-        if (send(c->ctl_fd, c->tx, 1 + FWD_HDR_LEN + (size_t)n, 0) < 0)
-            ufw_ratelog_emit(&c->rl_ctl, "WARN", "[" EP_NAME "] failed to send to server: %s",
-                             strerror(errno));
+        if (c->seq_enabled) {
+            c->tx[0] = FWD_TYPE_DATA_SEQ;
+            fwd_seq_pack(c->tx + 1, c->seq_next++);
+            fwd_hdr_pack(c->tx + 1 + FWD_SEQ_LEN, &m->remote);
+            if (n > 0)
+                memcpy(c->tx + FWD_DATA_SEQ_HDR_LEN, c->rx, (size_t)n);
+            dupsend_send(&c->dup, c->tx, FWD_DATA_SEQ_HDR_LEN + (size_t)n, ufw_mono_ms());
+        } else {
+            c->tx[0] = FWD_TYPE_DATA;
+            fwd_hdr_pack(c->tx + 1, &m->remote);
+            if (n > 0)
+                memcpy(c->tx + 1 + FWD_HDR_LEN, c->rx, (size_t)n);
+            dupsend_send(&c->dup, c->tx, 1 + FWD_HDR_LEN + (size_t)n, ufw_mono_ms());
+        }
         m->last_ms = ufw_mono_ms();
     }
+}
+
+/* Transmits one copy of an upstream datagram on the connected control socket. */
+static void tx_to_server(void *ctx, const uint8_t *buf, size_t len)
+{
+    struct client *c = ctx;
+
+    if (send(c->ctl_fd, buf, len, 0) < 0)
+        ufw_ratelog_emit(&c->rl_ctl, "WARN", "[" EP_NAME "] failed to send to server: %s",
+                         strerror(errno));
 }
 
 int client_main(const char *cfg_path)
@@ -373,6 +408,8 @@ int client_main(const char *cfg_path)
     char err[512];
     ini_t *ini;
     unsigned long ctl_port, hello_sec, idle_sec, max_maps;
+    unsigned dup_copies = 1;
+    uint64_t dup_delay_ms = 0;
     const char *server_host, *svc_host;
     const char *psk;
     int rc = 1;
@@ -432,6 +469,10 @@ int client_main(const char *cfg_path)
         log_error("[" EP_NAME "] max_mappings is invalid (1-%d)", MAX_MAPPINGS);
         goto out;
     }
+    if (ufw_get_dup_config(ini, "client", &dup_copies, &dup_delay_ms, err, sizeof(err)) != 0) {
+        log_error("[" EP_NAME "] %s", err);
+        goto out;
+    }
     psk = ini_get(ini, "key", "psk");
     if (!psk)
         psk = ini_get(ini, "client", "psk");
@@ -446,7 +487,7 @@ int client_main(const char *cfg_path)
     c.maps = calloc((size_t)c.ncap, sizeof(*c.maps));
     evs = calloc((size_t)c.ncap + 2, sizeof(*evs));
     c.rx = malloc(UFW_MAX_PKT);
-    c.tx = malloc(UFW_MAX_PKT + 1 + FWD_HDR_LEN);
+    c.tx = malloc(UFW_MAX_PKT + FWD_DATA_SEQ_HDR_LEN);
     if (!c.maps || !evs || !c.rx || !c.tx) {
         log_error("[" EP_NAME "] out of memory");
         goto out;
@@ -455,6 +496,12 @@ int client_main(const char *cfg_path)
     ufw_ratelog_reset(&c.rl_local);
     ufw_ratelog_reset(&c.rl_unacked);
     c.last_ack_ms = ufw_mono_ms();
+    dedup_reset(&c.dedup);
+    dupsend_init(&c.dup, tx_to_server, &c, dup_copies, dup_delay_ms, "[" EP_NAME "]");
+    /* Sequence numbers (and therefore duplicate suppression) only make sense when
+     * datagrams are actually duplicated; with duplicate_copies = 1 the old
+     * FWD_TYPE_DATA format is used, which older peers still understand. */
+    c.seq_enabled = dup_copies >= 2;
 
     c.epfd = epoll_create1(EPOLL_CLOEXEC);
     if (c.epfd < 0) {
@@ -494,6 +541,10 @@ int client_main(const char *cfg_path)
                  idle_sec);
     }
 
+    log_info("[" EP_NAME "] sending every datagram %u time(s), %llu ms apart, and dropping "
+             "duplicates on receive",
+             dup_copies, (unsigned long long)dup_delay_ms);
+
     c.next_hello_ms = 0;
     for (;;) {
         uint64_t now = ufw_mono_ms();
@@ -518,6 +569,24 @@ int client_main(const char *cfg_path)
             if (until_hello < wait_ms)
                 wait_ms = until_hello;
         }
+        /* Release the delayed copies that are due and wake up in time for the
+         * next one. */
+        {
+            uint64_t due = dupsend_flush(&c.dup, now);
+            if (due != UFW_DUPSEND_NONE) {
+                int64_t until = (int64_t)(due - ufw_mono_ms());
+                if (until < wait_ms)
+                    wait_ms = until;
+            }
+        }
+        if (now >= c.next_stats_ms) {
+            c.next_stats_ms = now + 60000;
+            if (c.dedup.dup)
+                log_info("[" EP_NAME "] duplicate suppression: %llu copies dropped, "
+                         "%llu datagrams forwarded",
+                         (unsigned long long)c.dedup.dup,
+                         (unsigned long long)c.dedup.seen);
+        }
         if (wait_ms < 1)
             wait_ms = 1;
 
@@ -539,6 +608,7 @@ int client_main(const char *cfg_path)
     rc = 0;
 
 out:
+    dupsend_free(&c.dup);
     for (int i = 0; i < c.nmaps; i++)
         if (c.maps[i].fd >= 0)
             close(c.maps[i].fd);

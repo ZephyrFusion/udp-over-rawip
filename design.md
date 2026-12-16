@@ -23,6 +23,17 @@ server, prefixes them with 0x01 and the 48-bit IPv4 address + port header, and s
 to the server control port; the server forwards them back through the data port to the
 internet client.
 
+Every datagram on the control port is sent `client.duplicate_copies` /
+`server.duplicate_copies` times (default 2), `*_duplicate_delay_ms` apart
+(default 5 ms). All copies carry the same 32-bit sequence number, so the receiver
+can drop the repeats: it remembers the numbers it admitted in the last 5 seconds,
+at most 4096 of them (the oldest one is evicted first, an expired one at once).
+Both bounds are needed - the count bound caps the work at high packet rates, the
+age bound is what lets the window recover after a peer restarts and starts
+counting from 0 again. With
+`duplicate_copies = 1` the sequence number is left out and every datagram is sent
+once, which keeps the wire format compatible with older builds.
+
 The first byte of every message on the control port is a type, so data messages from the
 server to the client also carry a 0x01 prefix (0x01 + 48-bit header + payload) so that they
 can be told apart from the 0x02 ACK.

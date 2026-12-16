@@ -13,8 +13,16 @@
 
 /* Message types on the control port (first byte). */
 #define FWD_TYPE_HELLO 0x00 /* client -> server: 0x00 | ts(8) | hmac(32) */
-#define FWD_TYPE_DATA 0x01  /* both directions: 0x01 | hdr(6) | payload */
+#define FWD_TYPE_DATA 0x01  /* both directions: 0x01 | hdr(6) | payload (no sequence) */
 #define FWD_TYPE_ACK 0x02   /* server -> client: 0x02 | cts(8) | sts(8) | hmac(32) */
+#define FWD_TYPE_DATA_SEQ 0x03 /* both directions: 0x03 | seq(4) | hdr(6) | payload */
+
+/* Sequence number carried by FWD_TYPE_DATA_SEQ. The sender increments it for every
+ * datagram it forwards, and sends the same sequence number in every copy of that
+ * datagram, so the receiver can drop the duplicates. */
+#define FWD_SEQ_LEN 4
+/* Bytes of a FWD_TYPE_DATA_SEQ message before the payload. */
+#define FWD_DATA_SEQ_HDR_LEN (1 + FWD_SEQ_LEN + FWD_HDR_LEN)
 
 #define FWD_TS_LEN 8
 #define FWD_KEY_LEN 32
@@ -38,6 +46,9 @@ int fwd_addr_eq(const struct fwd_addr *a, const struct fwd_addr *b);
 const char *fwd_addr_str(const struct fwd_addr *a, char *buf, size_t buflen);
 
 void fwd_addr_from_sockaddr(struct fwd_addr *a, const struct sockaddr_in *sin);
+
+void fwd_seq_pack(uint8_t out[FWD_SEQ_LEN], uint32_t seq);
+uint32_t fwd_seq_unpack(const uint8_t in[FWD_SEQ_LEN]);
 
 /* Derives the hmac key from the pre-shared key. A psk of 64 hex characters is
  * treated as 32 raw bytes; anything else is treated as a passphrase and stretched

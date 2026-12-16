@@ -101,6 +101,20 @@ void fwd_addr_from_sockaddr(struct fwd_addr *a, const struct sockaddr_in *sin)
     a->port = ntohs(sin->sin_port);
 }
 
+void fwd_seq_pack(uint8_t out[FWD_SEQ_LEN], uint32_t seq)
+{
+    out[0] = (uint8_t)(seq >> 24);
+    out[1] = (uint8_t)(seq >> 16);
+    out[2] = (uint8_t)(seq >> 8);
+    out[3] = (uint8_t)(seq);
+}
+
+uint32_t fwd_seq_unpack(const uint8_t in[FWD_SEQ_LEN])
+{
+    return ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) |
+           (uint32_t)in[3];
+}
+
 static void put_be64(uint8_t *out, uint64_t v)
 {
     for (int i = 0; i < 8; i++)
