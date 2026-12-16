@@ -165,8 +165,8 @@ Downstream data messages carry the `0x01` type byte so they can be told apart fr
 
 International links (and policers in general) drop single datagrams. The forwarder
 therefore sends every datagram more than once over the client <-> server link:
-the first copy immediately, the rest `duplicate_delay_ms` apart (5 ms by default,
-one copy every 5 ms after the first). All copies carry the same 32-bit sequence
+the first copy immediately, the rest `duplicate_delay_ms` apart (50 ms by default,
+one copy every 50 ms after the first). All copies carry the same 32-bit sequence
 number, and the receiver remembers the numbers it admitted recently, so a copy
 that shows up twice is dropped before it reaches the local service or the internet
 client. That memory is bounded both by count and by age: at most 4096 numbers are
@@ -178,7 +178,9 @@ within one run of the sending process, so a peer that restarts - and starts
 counting from 0 again - must not have its new traffic taken for a replay of the
 old one. On a slow link the count bound alone would keep the previous run's
 numbers around for many minutes. A copy only ever travels `duplicate_delay_ms`
-behind the original, so 5 seconds is a very wide margin.
+behind the original, so 5 seconds is a very wide margin. (The count-only version of
+this window deadlocked a live path when the client machine rebooted; see the incident
+note below.)
 
 Spacing the copies matters, and what matters is the total span `(copies - 1) *
 duplicate_delay_ms`, not the number of copies. Measured on a 60 packets/s,
@@ -234,6 +236,70 @@ rejected (for at most 60 seconds) until they catch up, after which it heals itse
 - The data port is open to the internet, so anyone who can send packets to `data_port`
   can reach the local service behind the client. Use it together with a firewall and the
   local service's own access control.
+
+## Incident: a restarted peer deadlocked the duplicate window (2026-12-16)
+
+Deployment: server on `raye` (144.34.131.147, `la.nebula.moe`), second server on
+`roze` (121.40.137.206, `sh.nebula.moe`), both clients on `lap` behind a NAT,
+forwarding to a Factorio server on 127.0.0.1:34197.
+
+Symptom: one of the two paths (`la`) stopped carrying traffic. Its Factorio client
+could still receive, and `handshake with server succeeded (ACK received), link is up`
+kept appearing every 30 seconds, but nothing it sent ever reached the server, and the
+game disconnected shortly after joining. The other path (`sh`) was fine.
+
+Diagnosis, in the order that actually narrowed it down:
+
+1. Both ends alive, control channel healthy: the server's control port saw a
+   handshake out of the client's port every 30 seconds and answered it, and the data
+   port accepted the client's packets (nft `udp dport 34198 counter` ticking up).
+2. The server's own counter was the giveaway. It logged
+   `duplicate suppression: 290485 copies dropped (656 stale), 318887 datagrams forwarded`
+   once a minute and `datagrams forwarded` had not moved since the previous evening,
+   while `stale` kept growing. Every upstream datagram was being thrown away, quietly.
+3. A capture on both ends pinned it to the server: internet -> data port -> control
+   port -> client -> 127.0.0.1:34197 -> reply -> client -> control port all showed up,
+   and the server logged nothing at all while swallowing the reply.
+4. `stale` is the old sliding window's "more than 1024 behind the newest number" case.
+   The client process on `lap` restarts whenever the machine reboots (daily), and a
+   restarted sender starts counting from 0 again, while the server's window anchor was
+   still at the previous run's total. On `sh` the anchor happened to be within 1024 of
+   0, so it worked; on `la` it was 318887, so every datagram of the new run counted as
+   stale. That is a deadlock, not a slow start: the datagrams being dropped are what
+   would have moved the anchor forward.
+
+What the window actually needs to be:
+
+- Sequence numbers are only meaningful within one run of the sending process. Nothing
+  in the protocol ties them to a session, and tying them to the handshake would not be
+  enough on its own: a handshake can be lost, and a peer that restarts while its old
+  numbers are still remembered collides with them.
+- What the receiver wants to know is "did I forward this datagram a moment ago".
+  A moment is bounded: a second copy never travels more than `duplicate_delay_ms` behind
+  the original. So the memory is bounded by count *and* by age now
+  (`UFW_DEDUP_RING` = 4096, `UFW_DEDUP_MAX_AGE_MS` = 5000): the count bound caps memory
+  and scan cost at high packet rates, the age bound is what makes the window recover on
+  its own after a restart, in at most five seconds and without needing anything from
+  the peer. See "Redundant sending and duplicate suppression" above.
+
+Operational notes that came out of this:
+
+- Restarting both ends at once made the old window agree again, which is what got the
+  path back that evening; restarting only the server would have broken the other
+  direction just as thoroughly. With the current window the order does not matter.
+- The forwarder's silence is the reason this took a while to find: a datagram dropped
+  as a duplicate looks exactly like a datagram that never arrived. `stale` in the stats
+  line was the only visible symptom, and it is gone now because the condition cannot
+  happen any more.
+- To test a path end to end without a game client, send a 16-byte ConnectionRequest to
+  the data port and look for the server's 9-byte `Empty` reply: header byte `0x02`
+  (flags: type = ConnectionRequest), 16-bit message id, 16-bit confirm count (0),
+  `major`, `minor`, `patch` bytes, 32-bit build, 32-bit random request id - everything
+  little-endian after the header byte. The layout is in Hornwitser's
+  `factorio_dissector`; connecting directly to 127.0.0.1:34197 gives the same reply for
+  comparison. This is what distinguished "the forwarder is broken" from "the game is
+  refusing the client" (a real join additionally needs `require_user_verification` and
+  the game password).
 
 ## Known limitations
 
