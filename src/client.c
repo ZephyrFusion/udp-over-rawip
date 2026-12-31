@@ -15,6 +15,7 @@
 #include "common.h"
 #include "dedup.h"
 #include "dupsend.h"
+#include "rawip.h"
 #include "ini.h"
 #include "proto.h"
 
@@ -31,10 +32,11 @@ struct mapping {
 
 struct client {
     int epfd;
-    int ctl_fd; /* socket used to talk to the server control port */
+    struct raw_link link;
+    int ctl_fd; /* socket used to talk to the server raw link */
     unsigned char key[FWD_KEY_LEN];
 
-    struct sockaddr_storage server_addr; /* IPv4 or IPv6, from client.server_host */
+    struct sockaddr_storage server_addr; /* IPv4, from client.server_host */
     socklen_t server_slen;
     struct sockaddr_in svc_addr; /* the local service is always IPv4 */
 
@@ -232,7 +234,7 @@ static void send_hello(struct client *c)
     if (c->recent_cnt < (int)(sizeof(c->recent_ts) / sizeof(c->recent_ts[0])))
         c->recent_cnt++;
 
-    if (send(c->ctl_fd, pkt, sizeof(pkt), 0) < 0)
+    if (raw_send(&c->link, c->ctl_fd, pkt, sizeof(pkt), NULL) < 0)
         ufw_ratelog_emit(&c->rl_ctl, "WARN", "[" EP_NAME "] failed to send handshake: %s",
                          strerror(errno));
 }
@@ -284,7 +286,7 @@ static void handle_ack(struct client *c, const uint8_t *pkt, size_t len)
 static void on_ctl_readable(struct client *c)
 {
     for (;;) {
-        ssize_t n = recv(c->ctl_fd, c->rx, UFW_MAX_PKT, 0);
+        ssize_t n = raw_recv(&c->link, c->ctl_fd, c->rx, NULL);
 
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -307,7 +309,7 @@ static void on_ctl_readable(struct client *c)
         }
         if (c->rx[0] != FWD_TYPE_DATA && c->rx[0] != FWD_TYPE_DATA_SEQ) {
             ufw_ratelog_emit(&c->rl_ctl, "WARN",
-                             "[" EP_NAME "] unknown message type %u on control port", c->rx[0]);
+                             "[" EP_NAME "] unknown message type %u on raw link", c->rx[0]);
             continue;
         }
 
@@ -400,7 +402,7 @@ static void tx_to_server(void *ctx, const uint8_t *buf, size_t len)
 
     memcpy(c->wire, buf, len);
     fwd_wire_mask(c->wire, len);
-    if (send(c->ctl_fd, c->wire, len, 0) < 0)
+    if (raw_send(&c->link, c->ctl_fd, c->wire, len, NULL) < 0)
         ufw_ratelog_emit(&c->rl_ctl, "WARN", "[" EP_NAME "] failed to send to server: %s",
                          strerror(errno));
 }
@@ -412,7 +414,7 @@ int client_main(const char *cfg_path)
     struct epoll_event *evs = NULL;
     char err[512];
     ini_t *ini;
-    unsigned long ctl_port, hello_sec, idle_sec, max_maps;
+    unsigned long hello_sec, idle_sec, max_maps;
     unsigned dup_copies = 1;
     uint64_t dup_delay_ms = 0;
     const char *server_host, *svc_host;
@@ -430,19 +432,10 @@ int client_main(const char *cfg_path)
     }
 
     server_host = ini_get(ini, "client", "server_host");
-    if (ini_get_uint(ini, "client", "server_control_port", 0, 1, 65535, &ctl_port) != 0 ||
-        ctl_port == 0) {
-        log_error("[" EP_NAME "] client.server_control_port is missing or not within 1-65535");
+    if (ufw_parse_addr(server_host, 0, &c.server_addr, &c.server_slen, err, sizeof(err))) {
+        log_error("[client] invalid server_host: %s", err);
         goto out;
     }
-    if (!server_host) {
-        log_error("[" EP_NAME "] client.server_host is missing");
-        goto out;
-    }
-    /* The server link may run over IPv4 or IPv6. */
-    if (parse_ipport_pair(server_host, ini_get(ini, "client", "server_control_port"), 1,
-                          &c.server_addr, &c.server_slen, "server_host") != 0)
-        goto out;
 
     svc_host = ini_get(ini, "client", "local_service_host");
     if (!svc_host)
@@ -515,19 +508,13 @@ int client_main(const char *cfg_path)
         goto out;
     }
 
-    c.ctl_fd = socket(c.server_addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (c.ctl_fd < 0) {
-        log_error("[" EP_NAME "] socket: %s", strerror(errno));
+    c.ctl_fd = raw_open(&c.link, ini, "client", ini_get(ini, "client", "control_bind"), c.key);
+    if (c.ctl_fd < 0)
         goto out;
-    }
-    /* let the kernel pick the source port; after connect only packets from the
-     * server control port are accepted */
     if (connect(c.ctl_fd, (struct sockaddr *)&c.server_addr, c.server_slen) < 0) {
         log_error("[" EP_NAME "] connect to server failed: %s", strerror(errno));
         goto out;
     }
-
-    ufw_udp_set_buffers(c.ctl_fd, "[" EP_NAME "] control socket");
 
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
@@ -538,11 +525,10 @@ int client_main(const char *cfg_path)
     }
 
     {
-        char sbuf[64];
         char vbuf[64];
-        log_info("[" EP_NAME "] server control port %s, local service %s, "
+        log_info("[" EP_NAME "] server %s protocol %d, local service %s, "
                  "heartbeat interval %lu seconds, mapping idle timeout %lu seconds",
-                 ufw_sockaddr_str((struct sockaddr *)&c.server_addr, sbuf, sizeof(sbuf)),
+                 server_host, c.link.protocol,
                  ufw_sockaddr_str((struct sockaddr *)&c.svc_addr, vbuf, sizeof(vbuf)), hello_sec,
                  idle_sec);
     }

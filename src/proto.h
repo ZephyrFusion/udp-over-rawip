@@ -11,7 +11,7 @@
 /* Data header: 32-bit IPv4 address + 16-bit port, 48 bits total, network order. */
 #define FWD_HDR_LEN 6
 
-/* Message types on the control port (first byte). */
+/* Message types on the raw link (first byte). */
 #define FWD_TYPE_HELLO 0x00 /* client -> server: 0x00 | ts(8) | hmac(32) */
 #define FWD_TYPE_DATA 0x01  /* both directions: 0x01 | hdr(6) | payload (no sequence) */
 #define FWD_TYPE_ACK 0x02   /* server -> client: 0x02 | cts(8) | sts(8) | hmac(32) */
@@ -33,7 +33,7 @@
 /* Max allowed skew of handshake timestamps, in seconds. */
 #define FWD_TS_MAX_SKEW 60
 
-/* Transport-layer byte mask: every UDP datagram exchanged between server and
+/* Transport-layer byte mask: every inner message exchanged between server and
  * client has every byte XORed with this value on the wire. It is applied after
  * building a message and undone before parsing, so the protocol itself is
  * unchanged. */

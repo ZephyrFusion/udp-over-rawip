@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for the udp forwarder.
-
-Build ./udpforwarder first (make). Every case runs on 127.0.0.1, so neither
-internet access nor root privileges are required.
-"""
+"""Linux loopback integration tests. Run via make test in a private network namespace."""
 import hashlib
 import hmac
 import os
@@ -17,7 +13,7 @@ import time
 import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.environ.get("UFW_BIN", os.path.join(ROOT, "udpforwarder"))
+BIN = os.environ.get("UFW_BIN", os.path.join(ROOT, "udp-over-rawip"))
 
 PSK_HEX = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 TYPE_HELLO = 0x00
@@ -38,21 +34,6 @@ def free_udp_port():
     return port
 
 
-def has_ipv6():
-    """True when the host can bind/connect ::1."""
-    try:
-        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    except OSError:
-        return False
-    try:
-        s.bind(("::1", 0))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
 def derive_key(psk_hex=PSK_HEX):
     """Mirrors the kdf in proto.c: blake2b(key=master, salt=id_le64, personal=context)."""
     master = bytes.fromhex(psk_hex)
@@ -60,6 +41,35 @@ def derive_key(psk_hex=PSK_HEX):
     person = b"udpfwd01" + b"\0" * 8
     return hashlib.blake2b(b"", digest_size=32, key=master, salt=salt,
                            person=person).digest()
+
+
+class RawPeer:
+    """Independent raw IPv4 codec for tests with one hand-written peer."""
+    def __init__(self, host=2):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, 253)
+        self.sock.bind((f"127.0.0.{host}", 0))
+        self.close = self.sock.close
+        self.settimeout = self.sock.settimeout
+        self.client = host != 1
+
+    def tag(self, data, client):
+        salt = struct.pack("<Q", 253 * 2 + client)
+        key = hashlib.blake2b(key=derive_key(), digest_size=32, salt=salt,
+                              person=b"rawip001").digest()
+        return hashlib.blake2b(data, key=key, digest_size=16).digest()
+
+    def sendto(self, data, addr):
+        self.sock.sendto(data + self.tag(data, self.client), addr)
+
+    def recvfrom(self, size):
+        ip, addr = self.sock.recvfrom(65535)
+        assert ip[9] == 253 and ip[0] >> 4 == 4
+        data = ip[4 * (ip[0] & 15):-16]
+        assert ip[-16:] == self.tag(data, not self.client)
+        return data[:size], addr
+
+    def recv(self, size):
+        return self.recvfrom(size)[0]
 
 
 def wire_mask(data):
@@ -190,17 +200,13 @@ class Proc:
 
 class Env:
     def __init__(self, psk=PSK_HEX, client_extra="", server_extra="", idle_timeout=120,
-                 heartbeat=30, with_client=True, max_mappings=64, v6=False):
+                 heartbeat=30, with_client=True, max_mappings=64, protocol=253):
         self.svc = EchoService()
-        self.control_port = free_udp_port()
         self.data_port = free_udp_port()
-        # v6=True: the server <-> client link runs over IPv6, the data port stays IPv4.
-        ctl_bind = "control_bind = ::1\n" if v6 else ""
-        server_host = "::1" if v6 else "127.0.0.1"
         self.server = Proc("server", f"""
 [server]
 bind = 127.0.0.1
-{ctl_bind}control_port = {self.control_port}
+ip_protocol = {protocol}
 data_port = {self.data_port}
 client_idle_timeout = 180
 {server_extra}
@@ -211,8 +217,9 @@ psk = {psk}
         if with_client:
             self.client = Proc("client", f"""
 [client]
-server_host = {server_host}
-server_control_port = {self.control_port}
+server_host = 127.0.0.1
+control_bind = 127.0.0.2
+ip_protocol = {protocol}
 local_service_host = 127.0.0.1
 local_service_port = {self.svc.port}
 heartbeat_interval = {heartbeat}
@@ -313,18 +320,17 @@ def test_ack_protocol():
     env = Env(with_client=False)
     try:
         key = derive_key()
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
+        s = RawPeer(2)
         s.settimeout(2)
         ts = int(time.time())
-        s.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", 0))
         raw_ack = s.recv(1024)
         assert raw_ack[0] == (TYPE_ACK ^ WIRE_XOR), f"ACK is not masked on the wire: {raw_ack[0]:#04x}"
         check_ack(wire_mask(raw_ack), key, ts)
 
         # the second handshake (heartbeat) must be ACKed too
         ts2 = int(time.time()) + 1
-        s.sendto(wire_mask(hello_pkt(key, ts2)), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(key, ts2)), ("127.0.0.1", 0))
         check_ack(wire_mask(s.recv(1024)), key, ts2)
         s.close()
     finally:
@@ -337,11 +343,10 @@ def test_heartbeat_default_30s():
     env = Env(heartbeat=None) if False else None
     # start with a config that omits heartbeat_interval and check the log line
     svc = EchoService()
-    cport, dport = free_udp_port(), free_udp_port()
+    dport = free_udp_port()
     server = Proc("server", f"""
 [server]
 bind = 127.0.0.1
-control_port = {cport}
 data_port = {dport}
 [key]
 psk = {PSK_HEX}
@@ -349,7 +354,7 @@ psk = {PSK_HEX}
     client = Proc("client", f"""
 [client]
 server_host = 127.0.0.1
-server_control_port = {cport}
+control_bind = 127.0.0.2
 local_service_port = {svc.port}
 [key]
 psk = {PSK_HEX}
@@ -369,11 +374,10 @@ def test_reject_bad_mac():
     """A handshake with a bad MAC must not be ACKed."""
     env = Env(with_client=False)
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
+        s = RawPeer(2)
         s.settimeout(1.0)
         wrong = derive_key("ff" * 32)
-        s.sendto(wire_mask(hello_pkt(wrong)), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(wrong)), ("127.0.0.1", 0))
         assert recv_or_none(s, 1.0) is None, "handshake with a wrong psk was answered"
         s.close()
         assert "MAC verification failed" in env.server.text()
@@ -387,13 +391,12 @@ def test_reject_stale_and_future_ts():
     env = Env(with_client=False)
     try:
         key = derive_key()
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
+        s = RawPeer(2)
         s.settimeout(1.0)
         now = int(time.time())
-        s.sendto(wire_mask(hello_pkt(key, now - 300)), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(key, now - 300)), ("127.0.0.1", 0))
         assert recv_or_none(s) is None, "handshake with a stale timestamp was answered"
-        s.sendto(wire_mask(hello_pkt(key, now + 300)), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(key, now + 300)), ("127.0.0.1", 0))
         assert recv_or_none(s) is None, "handshake with a future timestamp was answered"
         s.close()
         assert "timestamp is off by more than" in env.server.text()
@@ -409,16 +412,14 @@ def test_reject_replayed_hello():
         key = derive_key()
         ts = int(time.time())
         pkt = hello_pkt(key, ts)
-        a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        a.bind(("127.0.0.1", 0))
+        a = RawPeer(2)
         a.settimeout(1.0)
-        a.sendto(wire_mask(pkt), ("127.0.0.1", env.control_port))
+        a.sendto(wire_mask(pkt), ("127.0.0.1", 0))
         check_ack(wire_mask(a.recv(1024)), key, ts)
 
-        b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        b.bind(("127.0.0.1", 0))
+        b = RawPeer(3)
         b.settimeout(1.0)
-        b.sendto(wire_mask(pkt), ("127.0.0.1", env.control_port))
+        b.sendto(wire_mask(pkt), ("127.0.0.1", 0))
         assert recv_or_none(b) is None, "replayed handshake got an ACK"
         a.close()
         b.close()
@@ -451,11 +452,10 @@ def test_mapping_timeout():
 def test_data_dropped_before_handshake():
     """Before any handshake the server must neither forward data nor crash."""
     svc = EchoService()
-    cport, dport = free_udp_port(), free_udp_port()
+    dport = free_udp_port()
     server = Proc("server", f"""
 [server]
 bind = 127.0.0.1
-control_port = {cport}
 data_port = {dport}
 [key]
 psk = {PSK_HEX}
@@ -579,39 +579,28 @@ def test_max_mappings_limit():
         env.cleanup()
 
 
-def test_ipv6_server_client_link():
-    """The server <-> client link runs over IPv6 while the internet side stays IPv4."""
-    if not has_ipv6():
-        print("    (skipped: the host has no usable ::1)")
-        return
-    env = Env(v6=True)
+def test_protocol_254():
+    """Use a non-default raw IPv4 protocol on both peers."""
+    env = Env(protocol=254)
     try:
-        assert "client control address updated to [::1]:" in env.server.text(), env.server.text()
-        assert "ipv6" in env.server.text(), env.server.text()
-        c = inet_client()
-        c.sendto(b"v6-link", ("127.0.0.1", env.data_port))
-        got = c.recv(65535)
-        assert got == b"echo:v6-link", got
-        # a second round reuses the mapping
-        c.sendto(b"again", ("127.0.0.1", env.data_port))
-        assert c.recv(65535) == b"echo:again"
-        c.close()
+        with inet_client() as c:
+            c.sendto(b"254", ("127.0.0.1", env.data_port))
+            assert c.recv(512) == b"echo:254"
+        assert "protocol 254" in env.server.text()
     finally:
         env.stop()
         env.cleanup()
 
 
-def test_dual_stack_control_port():
-    """A control port bound to :: also serves an IPv4 client (v4-mapped addresses)."""
-    if not has_ipv6():
-        print("    (skipped: the host has no usable ::1)")
-        return
-    env = Env(server_extra="control_bind = ::")
+def test_invalid_tag():
+    """Invalid transport tags never reach the handshake parser."""
+    env = Env(with_client=False)
     try:
-        c = inet_client()
-        c.sendto(b"dual", ("127.0.0.1", env.data_port))
-        assert c.recv(65535) == b"echo:dual"
-        c.close()
+        peer = RawPeer()
+        pkt = wire_mask(hello_pkt(derive_key()))
+        peer.sock.sendto(pkt + bytes(16), ("127.0.0.1", 0))
+        assert recv_or_none(peer, 0.3) is None
+        peer.close()
     finally:
         env.stop()
         env.cleanup()
@@ -629,30 +618,30 @@ def test_bad_config():
             os.unlink(path)
         return p.returncode, p.stderr.decode()
 
-    rc, err = run("server", "[server]\ncontrol_port = 7000\ndata_port = 7001\n")
+    rc, err = run("server", "[server]\nip_protocol = 253\ndata_port = 7001\n")
     assert rc != 0 and "psk" in err, err
 
-    rc, err = run("server", f"[server]\ncontrol_port = 0\ndata_port = 7001\n[key]\npsk = {PSK_HEX}\n")
-    assert rc != 0 and "control_port" in err, err
+    rc, err = run("server", f"[server]\nip_protocol = 0\ndata_port = 7001\n[key]\npsk = {PSK_HEX}\n")
+    assert rc != 0 and "ip_protocol" in err, err
 
-    rc, err = run("client", f"[client]\nserver_control_port = 7000\n[key]\npsk = {PSK_HEX}\n")
+    rc, err = run("client", f"[client]\nip_protocol = 253\n[key]\npsk = {PSK_HEX}\n")
     assert rc != 0 and "server_host" in err, err
 
-    rc, err = run("client", f"[client]\nserver_host = example.com\nserver_control_port = 7000\n"
+    rc, err = run("client", f"[client]\nserver_host = example.com\nip_protocol = 253\n"
                             f"local_service_port = 53\n[key]\npsk = {PSK_HEX}\n")
     assert rc != 0 and "server_host" in err, err
 
     # the internet-facing data port is IPv4 only
-    rc, err = run("server", f"[server]\nbind = ::\ncontrol_port = 7000\ndata_port = 7001\n"
+    rc, err = run("server", f"[server]\nbind = ::\ncontrol_bind = 127.0.0.1\nip_protocol = 253\ndata_port = 7001\n"
                             f"[key]\npsk = {PSK_HEX}\n")
     assert rc != 0 and "ipv4" in err and "data" in err, err
 
-    # the control port accepts IPv6 literals, but they still have to be valid
-    rc, err = run("server", f"[server]\ncontrol_bind = 2001:zz::1\ncontrol_port = 7000\n"
+    # raw IP accepts IPv4 literals only
+    rc, err = run("server", f"[server]\ncontrol_bind = 2001:zz::1\nip_protocol = 253\n"
                             f"data_port = 7001\n[key]\npsk = {PSK_HEX}\n")
     assert rc != 0 and "control" in err, err
 
-    rc, err = run("client", f"[client]\nserver_host = 1.2.3.4\nserver_control_port = 7000\n"
+    rc, err = run("client", f"[client]\nserver_host = 1.2.3.4\nip_protocol = 253\n"
                             f"[key]\npsk = short\n")
     assert rc != 0, err
 
@@ -681,11 +670,10 @@ def test_server_sends_two_copies_and_dedups_upstream():
     env = Env(with_client=False)
     try:
         key = derive_key()
-        ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        ctl.bind(("127.0.0.1", 0))
+        ctl = RawPeer(2)
         ctl.settimeout(2)
         ts = int(time.time())
-        ctl.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", 0))
         check_ack(wire_mask(ctl.recv(1024)), key, ts)
 
         # downstream: one datagram from the internet -> two copies on the control port
@@ -702,21 +690,21 @@ def test_server_sends_two_copies_and_dedups_upstream():
         # upstream: the same datagram twice -> forwarded to the internet client once
         ip, port = ip4_int("127.0.0.1"), c.getsockname()[1]
         for _ in range(2):
-            ctl.sendto(wire_mask(data_seq_pkt(1, ip, port, b"up")), ("127.0.0.1", env.control_port))
+            ctl.sendto(wire_mask(data_seq_pkt(1, ip, port, b"up")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"up"
         assert recv_or_none(c, 0.5) is None, "the duplicate copy was forwarded"
 
         # a new sequence number is forwarded again
-        ctl.sendto(wire_mask(data_seq_pkt(2, ip, port, b"up2")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(2, ip, port, b"up2")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"up2"
 
         # a copy that turns up after a newer sequence number was admitted is still
         # a duplicate (the window must have moved with the newest number)
-        ctl.sendto(wire_mask(data_seq_pkt(10, ip, port, b"ten")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(10, ip, port, b"ten")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"ten"
-        ctl.sendto(wire_mask(data_seq_pkt(11, ip, port, b"eleven")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(11, ip, port, b"eleven")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"eleven"
-        ctl.sendto(wire_mask(data_seq_pkt(10, ip, port, b"ten again")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(10, ip, port, b"ten again")), ("127.0.0.1", 0))
         assert recv_or_none(c, 0.5) is None, "a late duplicate copy was forwarded"
 
         # A number far below the newest one is not a duplicate: only numbers that
@@ -724,16 +712,16 @@ def test_server_sends_two_copies_and_dedups_upstream():
         # that restarts and starts counting from 0 again; before, everything the new
         # run sent was dropped as stale because it was more than the window behind
         # the newest number (see tests/test_dedup.c for the same thing in isolation).
-        ctl.sendto(wire_mask(data_seq_pkt(2048, ip, port, b"far")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(2048, ip, port, b"far")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"far"
-        ctl.sendto(wire_mask(data_seq_pkt(0, ip, port, b"restarted")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(0, ip, port, b"restarted")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"restarted"
         # ... and its own second copy is still dropped
-        ctl.sendto(wire_mask(data_seq_pkt(0, ip, port, b"restarted")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(0, ip, port, b"restarted")), ("127.0.0.1", 0))
         assert recv_or_none(c, 0.5) is None, "a duplicate copy was forwarded"
 
         # the legacy 0x01 format is still understood
-        ctl.sendto(wire_mask(data_pkt(ip, port, b"legacy")), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_pkt(ip, port, b"legacy")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"legacy"
         ctl.close()
         c.close()
@@ -746,17 +734,15 @@ def test_client_dedups_downstream_and_duplicates_upstream():
     """A client talking to a hand-rolled server: the two copies of one 0x03 datagram
     reach the local service once, and the client's reply goes out twice."""
     svc = EchoService()
-    cport = free_udp_port()
+    srv = RawPeer(1)
     client = Proc("client", f"""
 [client]
 server_host = 127.0.0.1
-server_control_port = {cport}
+control_bind = 127.0.0.2
 local_service_port = {svc.port}
 [key]
 psk = {PSK_HEX}
 """)
-    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    srv.bind(("127.0.0.1", cport))
     srv.settimeout(3)
     try:
         key = derive_key()
@@ -792,11 +778,10 @@ def test_single_copy_mode_keeps_the_legacy_format():
     env = Env(with_client=False, server_extra="duplicate_copies = 1\n")
     try:
         key = derive_key()
-        ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        ctl.bind(("127.0.0.1", 0))
+        ctl = RawPeer(2)
         ctl.settimeout(2)
         ts = int(time.time())
-        ctl.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", 0))
         check_ack(wire_mask(ctl.recv(1024)), key, ts)
 
         c = inet_client()
@@ -809,7 +794,7 @@ def test_single_copy_mode_keeps_the_legacy_format():
         # legacy upstream datagrams are forwarded without duplicate suppression
         ip, port = ip4_int("127.0.0.1"), c.getsockname()[1]
         for _ in range(2):
-            ctl.sendto(wire_mask(data_pkt(ip, port, b"up")), ("127.0.0.1", env.control_port))
+            ctl.sendto(wire_mask(data_pkt(ip, port, b"up")), ("127.0.0.1", 0))
         assert c.recv(2048) == b"up"
         assert c.recv(2048) == b"up"
         ctl.close()
@@ -834,8 +819,8 @@ TESTS = [
     test_passthrough_passphrase_psk,
     test_sustained_traffic_with_fast_heartbeat,
     test_max_mappings_limit,
-    test_ipv6_server_client_link,
-    test_dual_stack_control_port,
+    test_protocol_254,
+    test_invalid_tag,
     test_bad_config,
     test_duplicate_copies_are_sent_and_deduplicated,
     test_server_sends_two_copies_and_dedups_upstream,

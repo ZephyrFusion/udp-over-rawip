@@ -1,4 +1,4 @@
-/* Server side: the control port receives client handshakes and return traffic,
+/* Server side: the raw link receives client handshakes and return traffic,
  * the data port talks to the internet. */
 #include "server.h"
 
@@ -15,6 +15,7 @@
 #include "common.h"
 #include "dedup.h"
 #include "dupsend.h"
+#include "rawip.h"
 #include "ini.h"
 #include "proto.h"
 
@@ -22,13 +23,13 @@
 
 struct server {
     int epfd;
+    struct raw_link link;
     int ctl_fd;
     int data_fd;
 
     unsigned char key[FWD_KEY_LEN];
 
-    struct sockaddr_storage client; /* client control address (IPv4 or IPv6) */
-    socklen_t client_slen;
+    struct sockaddr_storage client; /* client control address (IPv4) */
     int have_client;
     uint64_t client_seen_ms; /* monotonic time of the latest valid handshake */
     uint64_t client_last_ts; /* last accepted handshake timestamp, for replay protection */
@@ -53,10 +54,7 @@ struct server {
     uint8_t *wire; /* scratch buffer for the masked transport copy */
 };
 
-/* Binds a UDP socket. The control port may be IPv4 or IPv6 (an IPv6 bind also
- * accepts IPv4 peers, so a single socket can serve both); the data port is IPv4
- * only, because the internet-facing protocol carries 48-bit IPv4+port headers. */
-static int udp_bind(const char *bind_addr, unsigned long port, int allow_v6, const char *what)
+static int udp_bind(const char *bind_addr, unsigned long port, const char *what)
 {
     struct sockaddr_storage ss;
     socklen_t slen;
@@ -64,7 +62,7 @@ static int udp_bind(const char *bind_addr, unsigned long port, int allow_v6, con
     char abuf[64];
     int fd;
 
-    if (ufw_parse_addr(bind_addr ? bind_addr : "0.0.0.0", allow_v6, &ss, &slen, err, sizeof(err)) !=
+    if (ufw_parse_addr(bind_addr ? bind_addr : "0.0.0.0", 0, &ss, &slen, err, sizeof(err)) !=
         0) {
         log_error("[" EP_NAME "] %s bind address is invalid: %s", what, err);
         return -1;
@@ -75,13 +73,6 @@ static int udp_bind(const char *bind_addr, unsigned long port, int allow_v6, con
     if (fd < 0) {
         log_error("[" EP_NAME "] socket: %s", strerror(errno));
         return -1;
-    }
-
-    if (ss.ss_family == AF_INET6) {
-        /* Serve IPv4 peers through v4-mapped addresses too: the client may still
-         * reach us over IPv4. */
-        int off = 0;
-        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
     }
 
     ufw_udp_set_buffers(fd, what);
@@ -117,7 +108,7 @@ static void tx_to_client(void *ctx, const uint8_t *buf, size_t len)
         return;
     memcpy(s->wire, buf, len);
     fwd_wire_mask(s->wire, len);
-    if (sendto(s->ctl_fd, s->wire, len, 0, (struct sockaddr *)&s->client, s->client_slen) < 0)
+    if (raw_send(&s->link, s->ctl_fd, s->wire, len, &s->client) < 0)
         ufw_ratelog_emit(&s->rl_bad_data, "WARN", "[" EP_NAME "] failed to send to client: %s",
                          strerror(errno));
 }
@@ -127,7 +118,7 @@ static void send_to_client(struct server *s, const uint8_t *buf, size_t len)
     dupsend_send(&s->dup, buf, len, ufw_mono_ms());
 }
 
-/* Data port: internet client -> client control port. */
+/* Data port: internet client -> client raw link. */
 static void on_data_readable(struct server *s)
 {
     uint8_t hdr[FWD_HDR_LEN];
@@ -173,21 +164,20 @@ static void on_data_readable(struct server *s)
     }
 }
 
-/* Control port: handshakes (0x00) and client return traffic (0x01). */
+/* Raw link: handshakes (0x00) and client return traffic (0x01). */
 static void on_ctl_readable(struct server *s)
 {
     for (;;) {
-        struct sockaddr_storage src;
-        socklen_t slen = sizeof(src);
+        struct sockaddr_storage src = {0};
         ssize_t n;
 
-        n = recvfrom(s->ctl_fd, s->rx, UFW_MAX_PKT, 0, (struct sockaddr *)&src, &slen);
+        n = raw_recv(&s->link, s->ctl_fd, s->rx, &src);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 return;
             if (errno == EINTR)
                 continue;
-            log_error("[" EP_NAME "] control port recvfrom: %s", strerror(errno));
+            log_error("[" EP_NAME "] raw link recvfrom: %s", strerror(errno));
             return;
         }
         if (n < 1)
@@ -228,8 +218,7 @@ static void on_ctl_readable(struct server *s)
                          "handshake ACK sent", ufw_sockaddr_str((struct sockaddr *)&src, buf,
                                                                 sizeof(buf)));
             }
-            memcpy(&s->client, &src, (size_t)slen);
-            s->client_slen = slen;
+            s->client = src;
             s->have_client = 1;
             s->client_seen_ms = ufw_mono_ms();
             if (ts > s->client_last_ts)
@@ -238,7 +227,7 @@ static void on_ctl_readable(struct server *s)
             fwd_ack_build(s->key, ts, ufw_realtime_s(), s->ack);
             memcpy(s->wire, s->ack, sizeof(s->ack));
             fwd_wire_mask(s->wire, sizeof(s->ack));
-            if (sendto(s->ctl_fd, s->wire, sizeof(s->ack), 0, (struct sockaddr *)&src, slen) < 0)
+            if (raw_send(&s->link, s->ctl_fd, s->wire, sizeof(s->ack), &src) < 0)
                 ufw_ratelog_emit(&s->rl_bad_hello, "WARN",
                                  "[" EP_NAME "] failed to send handshake ACK: %s", strerror(errno));
             continue;
@@ -285,7 +274,7 @@ static void on_ctl_readable(struct server *s)
         }
 
         ufw_ratelog_emit(&s->rl_bad_data, "WARN",
-                         "[" EP_NAME "] unknown message type %u on control port", s->rx[0]);
+                         "[" EP_NAME "] unknown message type %u on raw link", s->rx[0]);
     }
 }
 
@@ -310,7 +299,7 @@ int server_main(const char *cfg_path)
     const char *bind_addr;
     const char *ctl_bind_addr;
     const char *psk;
-    unsigned long control_port, data_port, idle_sec;
+    unsigned long data_port, idle_sec;
     unsigned dup_copies = 1;
     uint64_t dup_delay_ms = 0;
     int rc = 1;
@@ -325,11 +314,6 @@ int server_main(const char *cfg_path)
         return 1;
     }
 
-    if (ini_get_uint(ini, "server", "control_port", 0, 1, 65535, &control_port) != 0 ||
-        control_port == 0) {
-        log_error("[" EP_NAME "] server.control_port is missing or not within 1-65535");
-        goto out;
-    }
     if (ini_get_uint(ini, "server", "data_port", 0, 1, 65535, &data_port) != 0 ||
         data_port == 0) {
         log_error("[" EP_NAME "] server.data_port is missing or not within 1-65535");
@@ -344,8 +328,6 @@ int server_main(const char *cfg_path)
         goto out;
     }
     bind_addr = ini_get(ini, "server", "bind");
-    /* The control port is the server <-> client link, so it may listen on IPv6; the
-     * data port stays IPv4 because it faces the internet. */
     ctl_bind_addr = ini_get(ini, "server", "control_bind");
     if (!ctl_bind_addr)
         ctl_bind_addr = bind_addr;
@@ -359,10 +341,10 @@ int server_main(const char *cfg_path)
     }
     s.client_idle_ms = (uint64_t)idle_sec * 1000;
 
-    s.ctl_fd = udp_bind(ctl_bind_addr, control_port, 1, "control");
+    s.ctl_fd = raw_open(&s.link, ini, "server", ctl_bind_addr, s.key);
     if (s.ctl_fd < 0)
         goto out;
-    s.data_fd = udp_bind(bind_addr, data_port, 0, "data");
+    s.data_fd = udp_bind(bind_addr, data_port, "data");
     if (s.data_fd < 0)
         goto out;
 
@@ -391,9 +373,9 @@ int server_main(const char *cfg_path)
      * FWD_TYPE_DATA format is used, which older peers still understand. */
     s.seq_enabled = dup_copies >= 2;
 
-    log_info("[" EP_NAME "] listening on %s control port %lu (ipv6-capable) / %s data port %lu "
+    log_info("[" EP_NAME "] listening on %s protocol %d / %s data port %lu "
              "(ipv4 only)",
-             ctl_bind_addr ? ctl_bind_addr : "*", control_port, bind_addr ? bind_addr : "*",
+             ctl_bind_addr ? ctl_bind_addr : "*", s.link.protocol, bind_addr ? bind_addr : "*",
              data_port);
     log_info("[" EP_NAME "] sending every datagram %u time(s), %llu ms apart, and dropping "
              "duplicates on receive",

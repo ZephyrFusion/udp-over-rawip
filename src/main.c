@@ -1,4 +1,4 @@
-/* udp forwarder entry point: udpforwarder server|client -c config-file */
+/* udp forwarder entry point: udp-over-rawip server|client -c config-file */
 #include <sodium.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,8 +12,8 @@ static void usage(const char *prog)
     fprintf(stderr,
             "udp forwarder %s\n"
             "usage:\n"
-            "  %s server [-c config-file]   defaults to /etc/udpforwarder/server.ini\n"
-            "  %s client [-c config-file]   defaults to /etc/udpforwarder/client.ini\n",
+            "  %s server [-c config-file]   defaults to /etc/udp-over-rawip/server.ini\n"
+            "  %s client [-c config-file]   defaults to /etc/udp-over-rawip/client.ini\n",
             UFW_VERSION, prog, prog);
 }
 
@@ -54,7 +54,7 @@ int main(int argc, char **argv)
         }
     }
     if (!cfg) {
-        snprintf(defcfg, sizeof(defcfg), "/etc/udpforwarder/%s.ini", mode);
+        snprintf(defcfg, sizeof(defcfg), "/etc/udp-over-rawip/%s.ini", mode);
         cfg = defcfg;
     }
 

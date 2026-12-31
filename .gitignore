@@ -1,6 +1,6 @@
 # Build artifacts
 *.o
-/udpforwarder
+/udp-over-rawip
 
 # Test caches
 __pycache__/
