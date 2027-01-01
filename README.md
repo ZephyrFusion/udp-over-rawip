@@ -8,6 +8,12 @@ protocol for heartbeats, ACKs and forwarded frames.
 UDP user <-> server:data_port <-> raw IPv4 <-> client <-> local UDP service
 ```
 
+If your local machine has a reachable public IPv4 address and you don’t mind
+that address changing between connections, you can run the `server` locally
+instead of renting a relay in mainland China. Both networks must pass the
+selected raw IP protocol in both directions. When the address changes, update
+`client.server_host` on the remote host and restart the client.
+
 ## Build and test
 
 `make` builds a static binary with musl-gcc and libsodium. First build downloads
